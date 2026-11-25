@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opticrange"
+version = "1.0.0"
+description = "Deterministic offline optical lightpath planning and resource audit"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "OpticRange maintainers"}]
+dependencies = []
+
+[project.scripts]
+opticrange = "opticrange.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["opticrange*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

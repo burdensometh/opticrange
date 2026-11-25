@@ -1,0 +1,21 @@
+{
+  "format":"opticrange-scenario-v1",
+  "network":{
+    "topology":{
+      "name":"regenerated-demo","revision":1,
+      "nodes":[{"id":"A"},{"id":"E","regeneration_capable":true},{"id":"D"}],
+      "spans":[
+        {"id":"AE","source":"A","target":"E","length_km":80,"srlgs":["west"],"slot_bands":[[0,28],[36,64]]},
+        {"id":"ED","source":"E","target":"D","length_km":80,"srlgs":["east"],"slot_bands":[[8,64]]}
+      ]
+    },
+    "grid":{"slots":64,"reserved":[[28,36]]},
+    "regenerators":{"capacities":{"E":{"default":2}},"claims":[],"revision":1},
+    "budget":{"version":"demo-v1","max_section_loss_db":26,"max_section_length_km":110,"launch_osnr_db":32,"min_osnr_db":12}
+  },
+  "steps":[
+    {"op":"reserve","demand":{"id":"regen-201","source":"A","target":"D","payload_slots":6,"guard_slots":1,"allow_regeneration":true}},
+    {"op":"inspect"},
+    {"op":"audit"}
+  ]
+}

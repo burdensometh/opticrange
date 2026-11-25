@@ -1,0 +1,28 @@
+{
+  "format": "opticrange-network-v1",
+  "network": {
+    "topology": {
+      "format": "opticrange-topology-v1",
+      "name": "diamond",
+      "revision": 1,
+      "nodes": [
+        {"id": "A"},
+        {"id": "B"},
+        {"id": "C"},
+        {"id": "D"},
+        {"id": "E", "regeneration_capable": true}
+      ],
+      "spans": [
+        {"id": "AB", "source": "A", "target": "B", "length_km": 45, "srlgs": ["north"], "slot_bands": [[0, 80]]},
+        {"id": "BD", "source": "B", "target": "D", "length_km": 45, "srlgs": ["north"], "slot_bands": [[0, 80]]},
+        {"id": "AC", "source": "A", "target": "C", "length_km": 50, "srlgs": ["south"], "slot_bands": [[0, 80]]},
+        {"id": "CD", "source": "C", "target": "D", "length_km": 50, "srlgs": ["south"], "slot_bands": [[0, 80]]},
+        {"id": "AE", "source": "A", "target": "E", "length_km": 80, "srlgs": ["west"], "slot_bands": [[0, 80]]},
+        {"id": "ED", "source": "E", "target": "D", "length_km": 80, "srlgs": ["east"], "slot_bands": [[0, 80]]}
+      ]
+    },
+    "grid": {"version": "flex-grid-v1", "slots": 80, "spacing_ghz": 6.25, "base_frequency_thz": 191.3, "reserved": [[38, 42]]},
+    "regenerators": {"format": "opticrange-regenerators-v1", "revision": 1, "capacities": {"E": {"default": 2}}, "claims": []},
+    "budget": {"version": "budget-v1", "max_section_loss_db": 26, "max_section_length_km": 110, "launch_osnr_db": 32, "min_osnr_db": 12}
+  }
+}

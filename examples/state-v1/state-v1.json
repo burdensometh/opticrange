@@ -1,0 +1,18 @@
+{
+  "format": "opticrange-reservation-state-v1",
+  "revision": 1,
+  "sequence": 0,
+  "spectrum": {
+    "format": "opticrange-spectrum-v1",
+    "grid": {"version":"flex-grid-v1","slots":64,"spacing_ghz":6.25,"base_frequency_thz":191.3,"reserved":[[30,34]]},
+    "revision": 1,
+    "claims": []
+  },
+  "regenerators": {
+    "format": "opticrange-regenerators-v1",
+    "capacities": {"E":{"default":2}},
+    "claims": [],
+    "revision": 1
+  },
+  "records": []
+}
