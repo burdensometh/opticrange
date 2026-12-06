@@ -23,101 +23,106 @@ class AuditEngine:
         findings: list[AuditFinding] = []
         topology = self.ledger.topology
         budget = self.ledger.budget
-        roles_seen: dict[str, set[str]] = {}
-        for plan in record.plans:
-            missing = tuple(span for span in plan.span_ids if span not in topology.spans)
-            disabled = tuple(
-                span for span in plan.span_ids if span in topology.spans and not topology.spans[span].enabled
-            )
-            if missing:
-                findings.append(
-                    AuditFinding(
-                        "missing_span",
-                        FindingSeverity.CRITICAL,
-                        record.service_id,
-                        record.generation,
-                        plan.role,
-                        "the committed lightpath refers to spans absent from the current topology",
-                        missing,
-                    )
-                )
+        directions = (("forward", record.forward_plans), ("reverse", record.reverse_plans))
+        for direction, plans in directions:
+            if not plans:
                 continue
-            if disabled:
-                findings.append(
-                    AuditFinding(
-                        "disabled_span",
-                        FindingSeverity.CRITICAL,
-                        record.service_id,
-                        record.generation,
-                        plan.role,
-                        "the committed lightpath traverses a disabled span",
-                        disabled,
-                    )
+            roles_seen: dict[str, set[str]] = {}
+            for plan in plans:
+                label = plan.role if direction == "forward" else f"reverse:{plan.role}"
+                missing = tuple(span for span in plan.span_ids if span not in topology.spans)
+                disabled = tuple(
+                    span for span in plan.span_ids if span in topology.spans and not topology.spans[span].enabled
                 )
-            try:
-                topology.verify_path(plan.span_ids, plan.demand.source, plan.demand.target)
-            except TopologyError as exc:
-                findings.append(
-                    AuditFinding(
-                        "broken_path",
-                        FindingSeverity.CRITICAL,
-                        record.service_id,
-                        record.generation,
-                        plan.role,
-                        str(exc),
-                        plan.span_ids,
+                if missing:
+                    findings.append(
+                        AuditFinding(
+                            "missing_span",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            label,
+                            "the committed lightpath refers to spans absent from the current topology",
+                            missing,
+                        )
                     )
-                )
-                continue
-            proof = evaluate_path(topology, plan.span_ids, budget, plan.regeneration_nodes)
-            if not proof.feasible:
-                findings.append(
-                    AuditFinding(
-                        "budget_invalid",
-                        FindingSeverity.CRITICAL,
-                        record.service_id,
-                        record.generation,
-                        plan.role,
-                        "the current impairment policy rejects at least one transparent section",
-                        plan.span_ids,
-                        expected=True,
-                        actual=False,
+                    continue
+                if disabled:
+                    findings.append(
+                        AuditFinding(
+                            "disabled_span",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            label,
+                            "the committed lightpath traverses a disabled span",
+                            disabled,
+                        )
                     )
-                )
-            elif plan.budget_policy_identity != budget.identity:
-                findings.append(
-                    AuditFinding(
-                        "budget_model_changed",
-                        FindingSeverity.WARNING,
-                        record.service_id,
-                        record.generation,
-                        plan.role,
-                        "the path remains feasible after recomputation under a different policy identity",
-                        plan.span_ids,
-                        expected=plan.budget_policy_identity,
-                        actual=budget.identity,
+                try:
+                    topology.verify_path(plan.span_ids, plan.demand.source, plan.demand.target)
+                except TopologyError as exc:
+                    findings.append(
+                        AuditFinding(
+                            "broken_path",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            label,
+                            str(exc),
+                            plan.span_ids,
+                        )
                     )
-                )
-            role_risks: set[str] = set()
-            for span_id in plan.span_ids:
-                span = topology.spans[span_id]
-                role_risks.add("lineage:" + span.lineage)
-                role_risks.update("srlg:" + value for value in span.srlgs)
-            roles_seen[plan.role] = role_risks
-        if "working" in roles_seen and "protection" in roles_seen:
-            shared = tuple(sorted(roles_seen["working"] & roles_seen["protection"]))
-            if shared:
-                findings.append(
-                    AuditFinding(
-                        "protection_risk_overlap",
-                        FindingSeverity.CRITICAL,
-                        record.service_id,
-                        record.generation,
-                        None,
-                        "working and protection paths no longer satisfy physical-risk separation",
-                        shared,
+                    continue
+                proof = evaluate_path(topology, plan.span_ids, budget, plan.regeneration_nodes)
+                if not proof.feasible:
+                    findings.append(
+                        AuditFinding(
+                            "budget_invalid",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            label,
+                            "the current impairment policy rejects at least one transparent section",
+                            plan.span_ids,
+                            expected=True,
+                            actual=False,
+                        )
                     )
-                )
+                elif plan.budget_policy_identity != budget.identity:
+                    findings.append(
+                        AuditFinding(
+                            "budget_model_changed",
+                            FindingSeverity.WARNING,
+                            record.service_id,
+                            record.generation,
+                            label,
+                            "the path remains feasible after recomputation under a different policy identity",
+                            plan.span_ids,
+                            expected=plan.budget_policy_identity,
+                            actual=budget.identity,
+                        )
+                    )
+                role_risks: set[str] = set()
+                for span_id in plan.span_ids:
+                    span = topology.spans[span_id]
+                    role_risks.add("lineage:" + span.lineage)
+                    role_risks.update("srlg:" + value for value in span.srlgs)
+                roles_seen[plan.role] = role_risks
+            if "working" in roles_seen and "protection" in roles_seen:
+                shared = tuple(sorted(roles_seen["working"] & roles_seen["protection"]))
+                if shared:
+                    findings.append(
+                        AuditFinding(
+                            "protection_risk_overlap",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            None if direction == "forward" else "reverse",
+                            "working and protection paths no longer satisfy physical-risk separation",
+                            shared,
+                        )
+                    )
         return findings
 
     def _resource_findings(self, records: Iterable[ReservationRecord]) -> tuple[list[AuditFinding], list[RepairAction], int]:

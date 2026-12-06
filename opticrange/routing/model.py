@@ -87,6 +87,109 @@ class Demand:
 
 
 @dataclass(frozen=True, slots=True)
+class BidirectionalDemand:
+    """One service contract whose two directions are planned independently.
+
+    Both directions share the demand id so that every spectrum and
+    regenerator claim of the service belongs to one owner and one
+    generation. The forward direction runs source->target; the reverse
+    direction runs target->source and may select different spans and
+    slot intervals.
+    """
+
+    id: str
+    source: str
+    target: str
+    payload_slots: int
+    guard_slots: int = 1
+    alignment: int = 1
+    allow_regeneration: bool = False
+    regenerator_capability: str = "default"
+    protection: str = "none"
+    max_hops: int = 12
+    candidate_limit: int = 32
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        self.forward_demand()  # reuses Demand validation for every field
+
+    def _direction(self, source: str, target: str) -> Demand:
+        return Demand(
+            id=self.id,
+            source=source,
+            target=target,
+            payload_slots=self.payload_slots,
+            guard_slots=self.guard_slots,
+            alignment=self.alignment,
+            allow_regeneration=self.allow_regeneration,
+            regenerator_capability=self.regenerator_capability,
+            protection=self.protection,
+            max_hops=self.max_hops,
+            candidate_limit=self.candidate_limit,
+            metadata=self.metadata,
+        )
+
+    def forward_demand(self) -> Demand:
+        return self._direction(self.source, self.target)
+
+    def reverse_demand(self) -> Demand:
+        return self._direction(self.target, self.source)
+
+    @property
+    def occupied_slots(self) -> int:
+        return self.payload_slots + 2 * self.guard_slots
+
+    @property
+    def identity(self) -> str:
+        return digest(self.to_dict())
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "target": self.target,
+            "payload_slots": self.payload_slots,
+            "guard_slots": self.guard_slots,
+            "alignment": self.alignment,
+            "allow_regeneration": self.allow_regeneration,
+            "regenerator_capability": self.regenerator_capability,
+            "protection": self.protection,
+            "max_hops": self.max_hops,
+            "candidate_limit": self.candidate_limit,
+            "metadata": dict(self.metadata),
+            "bidirectional": True,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> "BidirectionalDemand":
+        metadata = raw.get("metadata", {})
+        if not isinstance(metadata, Mapping):
+            raise ValidationError("demand metadata must be an object")
+        return cls(
+            id=str(raw.get("id", "")),
+            source=str(raw.get("source", "")),
+            target=str(raw.get("target", "")),
+            payload_slots=int(raw.get("payload_slots", 0)),
+            guard_slots=int(raw.get("guard_slots", 1)),
+            alignment=int(raw.get("alignment", 1)),
+            allow_regeneration=bool(raw.get("allow_regeneration", False)),
+            regenerator_capability=str(raw.get("regenerator_capability", "default")),
+            protection=str(raw.get("protection", "none")),
+            max_hops=int(raw.get("max_hops", 12)),
+            candidate_limit=int(raw.get("candidate_limit", 32)),
+            metadata=tuple(sorted((str(key), str(value)) for key, value in metadata.items())),
+        )
+
+
+def demand_from_dict(raw: Mapping[str, object]) -> Demand | BidirectionalDemand:
+    """Parse a demand document, honoring the bidirectional flag."""
+
+    if raw.get("bidirectional"):
+        return BidirectionalDemand.from_dict(raw)
+    return Demand.from_dict(raw)
+
+
+@dataclass(frozen=True, slots=True)
 class PlanSection:
     index: int
     source: str
@@ -288,3 +391,90 @@ class PlanPair:
             "protection": self.protection.to_dict(),
             "separation": self.separation,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class BidirectionalPlan:
+    """Up to four lightpath plans forming one bidirectional service.
+
+    The forward and reverse directions are planned independently and may
+    use different spans and slot intervals, but they belong to one
+    service: every plan carries the same demand id, so one generation
+    and one receipt cover the whole bundle.
+    """
+
+    forward_working: LightpathPlan
+    reverse_working: LightpathPlan
+    forward_protection: LightpathPlan | None = None
+    reverse_protection: LightpathPlan | None = None
+
+    def __post_init__(self) -> None:
+        if self.forward_working.role != "working" or self.reverse_working.role != "working":
+            raise ValidationError("bidirectional working plans must have the working role")
+        if (self.forward_protection is None) != (self.reverse_protection is None):
+            raise ValidationError("bidirectional protection must be symmetric across directions")
+        forward = self.forward_working.demand
+        reverse = self.reverse_working.demand
+        if forward.id != reverse.id:
+            raise ValidationError("bidirectional plans must share one service id")
+        mirrored = forward.to_dict()
+        mirrored["source"], mirrored["target"] = mirrored["target"], mirrored["source"]
+        if mirrored != reverse.to_dict():
+            raise ValidationError("bidirectional directions must share one service contract")
+        for direction, working, protection in (
+            ("forward", self.forward_working, self.forward_protection),
+            ("reverse", self.reverse_working, self.reverse_protection),
+        ):
+            if protection is None:
+                if working.demand.protection != "none":
+                    raise ValidationError(f"{direction} direction lacks its contracted protection path")
+                continue
+            if protection.role != "protection":
+                raise ValidationError(f"{direction} protection plan must have the protection role")
+            if protection.demand.to_dict() != working.demand.to_dict():
+                raise ValidationError(f"{direction} protection plan does not match its working demand")
+
+    @property
+    def plans(self) -> tuple[LightpathPlan, ...]:
+        plans = [self.forward_working]
+        if self.forward_protection is not None:
+            plans.append(self.forward_protection)
+        plans.append(self.reverse_working)
+        if self.reverse_protection is not None:
+            plans.append(self.reverse_protection)
+        return tuple(plans)
+
+    @property
+    def identity(self) -> str:
+        return digest(self.to_dict())
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "forward_working": self.forward_working.to_dict(),
+            "forward_protection": (
+                self.forward_protection.to_dict() if self.forward_protection is not None else None
+            ),
+            "reverse_working": self.reverse_working.to_dict(),
+            "reverse_protection": (
+                self.reverse_protection.to_dict() if self.reverse_protection is not None else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> "BidirectionalPlan":
+        forward_protection = raw.get("forward_protection")
+        reverse_protection = raw.get("reverse_protection")
+        return cls(
+            forward_working=LightpathPlan.from_dict(raw["forward_working"]),
+            reverse_working=LightpathPlan.from_dict(raw["reverse_working"]),
+            forward_protection=(
+                LightpathPlan.from_dict(forward_protection)
+                if isinstance(forward_protection, Mapping)
+                else None
+            ),
+            reverse_protection=(
+                LightpathPlan.from_dict(reverse_protection)
+                if isinstance(reverse_protection, Mapping)
+                else None
+            ),
+        )

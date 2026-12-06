@@ -15,7 +15,7 @@ from ..impairment import (
     RegeneratorPhase,
     RegeneratorPool,
 )
-from ..routing import LightpathPlan, PlanPair
+from ..routing import BidirectionalPlan, LightpathPlan, PlanPair
 from ..spectrum import Claim, ClaimPhase, SpectrumState
 from .model import ReservationRecord, ReservationReceipt, ReservationStatus
 from .store import ReservationStore
@@ -174,26 +174,48 @@ class ReservationLedger:
             regenerator_revision=self.regenerators.revision,
             ledger_revision=self.revision,
             replayed=replayed,
+            reverse_working_plan_identity=(
+                record.reverse_working.identity if record.reverse_working else None
+            ),
+            reverse_protection_plan_identity=(
+                record.reverse_protection.identity if record.reverse_protection else None
+            ),
         )
 
-    def reserve(self, plan_or_pair: LightpathPlan | PlanPair) -> ReservationReceipt:
-        if isinstance(plan_or_pair, PlanPair):
+    @staticmethod
+    def _same_plan(stored: LightpathPlan | None, incoming: LightpathPlan | None) -> bool:
+        if stored is None or incoming is None:
+            return stored is None and incoming is None
+        return stored.identity == incoming.identity
+
+    def reserve(self, plan_or_pair: LightpathPlan | PlanPair | BidirectionalPlan) -> ReservationReceipt:
+        if isinstance(plan_or_pair, BidirectionalPlan):
+            working = plan_or_pair.forward_working
+            protection = plan_or_pair.forward_protection
+            reverse_working: LightpathPlan | None = plan_or_pair.reverse_working
+            reverse_protection: LightpathPlan | None = plan_or_pair.reverse_protection
+        elif isinstance(plan_or_pair, PlanPair):
             working = plan_or_pair.working
             protection = plan_or_pair.protection
-            plans = (working, protection)
+            reverse_working = None
+            reverse_protection = None
         else:
             working = plan_or_pair
             protection = None
-            plans = (working,)
+            reverse_working = None
+            reverse_protection = None
+        plans = tuple(
+            plan
+            for plan in (working, protection, reverse_working, reverse_protection)
+            if plan is not None
+        )
         existing = self.active(working.demand.id)
         if existing is not None:
-            same = existing.working.identity == working.identity and (
-                (existing.protection is None and protection is None)
-                or (
-                    existing.protection is not None
-                    and protection is not None
-                    and existing.protection.identity == protection.identity
-                )
+            same = (
+                existing.working.identity == working.identity
+                and self._same_plan(existing.protection, protection)
+                and self._same_plan(existing.reverse_working, reverse_working)
+                and self._same_plan(existing.reverse_protection, reverse_protection)
             )
             if same:
                 return self._receipt(existing, replayed=True)
@@ -207,6 +229,8 @@ class ReservationLedger:
                 "generation": generation,
                 "working": working.identity,
                 "protection": protection.identity if protection else None,
+                "reverse_working": reverse_working.identity if reverse_working else None,
+                "reverse_protection": reverse_protection.identity if reverse_protection else None,
             }
         )[:24]
         spectrum_claims, regenerator_claims = self._claims(
@@ -219,6 +243,8 @@ class ReservationLedger:
             generation=generation,
             working_plan=working.identity,
             protection_plan=protection.identity if protection else None,
+            reverse_working_plan=reverse_working.identity if reverse_working else None,
+            reverse_protection_plan=reverse_protection.identity if reverse_protection else None,
         )
         spectrum_prepared = False
         regenerators_prepared = False
@@ -244,6 +270,8 @@ class ReservationLedger:
                 transaction_id,
                 ReservationStatus.COMMITTED,
                 self.sequence,
+                reverse_working=reverse_working,
+                reverse_protection=reverse_protection,
             )
             self._records[(record.service_id, record.generation)] = record
             self._active[record.service_id] = record.generation

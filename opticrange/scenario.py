@@ -9,7 +9,7 @@ from typing import Mapping
 from .errors import OpticRangeError, ValidationError
 from .fiber import FiberSpan
 from .impairment import BudgetPolicy
-from .routing import Demand
+from .routing import BidirectionalDemand, Demand, demand_from_dict
 from .service import NetworkService, load_network
 
 
@@ -36,11 +36,11 @@ class ScenarioRunner:
         self.service = NetworkService(load_network(document), state_dir=state_dir)
         self._last_change = None
 
-    def _demand(self, step: Mapping[str, object]) -> Demand:
+    def _demand(self, step: Mapping[str, object]) -> Demand | BidirectionalDemand:
         raw = step.get("demand")
         if not isinstance(raw, Mapping):
             raise ValidationError("plan/reserve step requires demand object")
-        return Demand.from_dict(raw)
+        return demand_from_dict(raw)
 
     def execute(self, step: Mapping[str, object]) -> object:
         operation = str(step.get("op", ""))

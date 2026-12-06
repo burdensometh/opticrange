@@ -11,7 +11,14 @@ from .errors import ValidationError
 from .fiber import FiberSpan, Topology, TopologyChange, TopologyStore
 from .impairment import BudgetPolicy, RegeneratorPool, RegeneratorSnapshot
 from .reservation import ReservationLedger, ReservationReceipt
-from .routing import Demand, LightpathPlan, LightpathPlanner, PlanPair
+from .routing import (
+    BidirectionalDemand,
+    BidirectionalPlan,
+    Demand,
+    LightpathPlan,
+    LightpathPlanner,
+    PlanPair,
+)
 from .spectrum import GridSpec, SpectrumSnapshot, SpectrumState
 
 
@@ -106,13 +113,15 @@ class NetworkService:
             self.budget,
         )
 
-    def plan(self, demand: Demand) -> LightpathPlan | PlanPair:
+    def plan(self, demand: Demand | BidirectionalDemand) -> LightpathPlan | PlanPair | BidirectionalPlan:
         planner = self.planner()
+        if isinstance(demand, BidirectionalDemand):
+            return planner.plan_bidirectional(demand)
         if demand.protection == "none":
             return planner.plan(demand)
         return planner.plan_protected(demand)
 
-    def reserve(self, demand: Demand) -> ReservationReceipt:
+    def reserve(self, demand: Demand | BidirectionalDemand) -> ReservationReceipt:
         return self.ledger.reserve(self.plan(demand))
 
     def release(self, service_id: str, generation: int | None = None) -> dict[str, object]:

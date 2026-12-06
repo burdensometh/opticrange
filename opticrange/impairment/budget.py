@@ -210,7 +210,7 @@ def evaluate_section(spans: Sequence[FiberSpan], policy: BudgetPolicy) -> Sectio
         budgets.append(
             SpanBudget(
                 span.id,
-                round(span.length_km, digits),
+                round(float(span.length_km), digits),
                 round(fiber_loss, digits),
                 round(span.connector_loss_db, digits),
                 round(span.amplifier_gain_db, digits),

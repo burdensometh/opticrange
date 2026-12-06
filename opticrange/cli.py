@@ -38,9 +38,9 @@ def command_validate(args: argparse.Namespace) -> object:
     demands = []
     for step in document.get("steps", []):
         if isinstance(step, Mapping) and isinstance(step.get("demand"), Mapping):
-            from .routing import Demand
+            from .routing import demand_from_dict
 
-            demands.append(Demand.from_dict(step["demand"]).to_dict())
+            demands.append(demand_from_dict(step["demand"]).to_dict())
     return {
         "valid": True,
         "topology_identity": definition.topology.identity,

@@ -36,8 +36,8 @@ class ImpactIndex:
         for record in records:
             if not record.active:
                 continue
-            for plan in record.plans:
-                key = (record.service_id, record.generation, plan.role)
+            for label, plan in record.labeled_plans():
+                key = (record.service_id, record.generation, label)
                 for span_id in plan.span_ids:
                     self._spans.setdefault(span_id, set()).add(key)
                 for section in plan.sections:
@@ -51,8 +51,8 @@ class ImpactIndex:
         for record in records:
             if not record.active:
                 continue
-            for plan in record.plans:
-                key = (record.service_id, record.generation, plan.role)
+            for label, plan in record.labeled_plans():
+                key = (record.service_id, record.generation, label)
                 for span_id in plan.span_ids:
                     span = spans.get(span_id)
                     if span is None:

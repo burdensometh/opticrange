@@ -10,12 +10,23 @@ from ..fiber import PathCandidate, Topology, enumerate_paths
 from ..impairment import (
     BudgetPolicy,
     PathProof,
+    RegeneratorClaim,
+    RegeneratorPhase,
+    RegeneratorPool,
     RegeneratorSnapshot,
     evaluate_path,
     split_feasible_sections,
 )
-from ..spectrum import SpectrumSnapshot, SpectrumState, first_fit
-from .model import Demand, LightpathPlan, PlanPair, PlanSection, SearchStats
+from ..spectrum import Claim, ClaimPhase, SpectrumSnapshot, SpectrumState, first_fit
+from .model import (
+    BidirectionalDemand,
+    BidirectionalPlan,
+    Demand,
+    LightpathPlan,
+    PlanPair,
+    PlanSection,
+    SearchStats,
+)
 
 
 class LightpathPlanner:
@@ -25,12 +36,26 @@ class LightpathPlanner:
         spectrum: SpectrumSnapshot,
         regenerators: RegeneratorSnapshot,
         budget: BudgetPolicy,
+        *,
+        tentative_spectrum: Iterable[Claim] = (),
+        tentative_regenerators: Iterable[RegeneratorClaim] = (),
     ) -> None:
         self.topology = topology
         self.spectrum = spectrum
         self.regenerators = regenerators
         self.budget = budget
         self._spectrum_state = SpectrumState.from_snapshot(spectrum)
+        tentative_spectrum = tuple(tentative_spectrum)
+        if tentative_spectrum:
+            self._spectrum_state.prepare(
+                tentative_spectrum, expected_revision=self._spectrum_state.revision
+            )
+        self._search_regenerators = regenerators
+        tentative_regenerators = tuple(tentative_regenerators)
+        if tentative_regenerators:
+            pool = RegeneratorPool.from_snapshot(regenerators)
+            pool.prepare(tentative_regenerators, expected_revision=pool.revision)
+            self._search_regenerators = pool.snapshot()
 
     def _paths(
         self,
@@ -155,7 +180,7 @@ class LightpathPlanner:
         )
         if not paths:
             raise NoRouteError(f"no path for {demand.source}->{demand.target}")
-        capable = self.regenerators.capable_nodes(demand.regenerator_capability)
+        capable = self._search_regenerators.capable_nodes(demand.regenerator_capability)
         rejected_budget = 0
         rejected_spectrum = 0
         scans = 0
@@ -237,6 +262,82 @@ class LightpathPlanner:
             forbidden_lineages=forbidden_lineages,
         )
         return PlanPair(working, protection, demand.protection)
+
+    def _plan_direction(self, demand: Demand) -> tuple[LightpathPlan, LightpathPlan | None]:
+        if demand.protection == "none":
+            return self.plan(demand, role="working"), None
+        pair = self.plan_protected(demand)
+        return pair.working, pair.protection
+
+    @staticmethod
+    def _tentative_claims(
+        demand: BidirectionalDemand,
+        plans: tuple[LightpathPlan, ...],
+    ) -> tuple[tuple[Claim, ...], tuple[RegeneratorClaim, ...]]:
+        transaction_id = "bidirectional-direction-planning"
+        spectrum: list[Claim] = []
+        regenerators: list[RegeneratorClaim] = []
+        for plan in plans:
+            for span_id, occupied, payload in plan.all_claims():
+                spectrum.append(
+                    Claim(
+                        span_id,
+                        occupied,
+                        payload,
+                        demand.id,
+                        1,
+                        transaction_id,
+                        ClaimPhase.PREPARED,
+                        plan.role,
+                    )
+                )
+            for node in plan.regeneration_nodes:
+                regenerators.append(
+                    RegeneratorClaim(
+                        node,
+                        demand.id,
+                        1,
+                        transaction_id,
+                        plan.demand.regenerator_capability,
+                        1,
+                        RegeneratorPhase.PREPARED,
+                    )
+                )
+        return tuple(spectrum), tuple(regenerators)
+
+    def plan_bidirectional(self, demand: BidirectionalDemand) -> BidirectionalPlan:
+        """Plan both directions of one service against coordinated resources.
+
+        The reverse direction is searched with the forward direction's
+        spectrum intervals and regenerator units tentatively applied, so
+        the two directions can never claim the same slots on a shared
+        span or overdraw a regenerator pool. Pinned revisions and
+        identities still come from the original snapshots, keeping the
+        resulting plans committable by the reservation ledger.
+        """
+
+        forward_working, forward_protection = self._plan_direction(demand.forward_demand())
+        forward_plans = (
+            (forward_working,)
+            if forward_protection is None
+            else (forward_working, forward_protection)
+        )
+        tentative_spectrum, tentative_regenerators = self._tentative_claims(demand, forward_plans)
+        reverse_planner = LightpathPlanner(
+            self.topology,
+            self.spectrum,
+            self.regenerators,
+            self.budget,
+            tentative_spectrum=tentative_spectrum,
+            tentative_regenerators=tentative_regenerators,
+        )
+        reverse_working, reverse_protection = reverse_planner._plan_direction(demand.reverse_demand())
+        return BidirectionalPlan(
+            forward_working=forward_working,
+            reverse_working=reverse_working,
+            forward_protection=forward_protection,
+            reverse_protection=reverse_protection,
+        )
 
     def replan_with_demand(self, plan: LightpathPlan, **changes: object) -> LightpathPlan:
         return self.plan(replace(plan.demand, **changes), role=plan.role)

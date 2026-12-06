@@ -2,11 +2,12 @@
 
 OpticRange is an offline planner for an optical transport network that you own. It models directed fiber spans, flex-grid spectrum, optical loss, finite regenerator pools, committed lightpaths and primary/backup relationships. It never connects to or configures a device.
 
-The planner exposes four complete workflows:
+The planner exposes five complete workflows:
 
 - find a route whose payload and guard bands use one continuous slot interval on every span;
 - split a route at capable nodes when transparent reach is exceeded and permit a new interval after regeneration;
 - reserve a link- or SRLG-disjoint primary/backup pair in one transaction;
+- establish a bidirectional service whose two directions are planned independently — they may use different spans and slot intervals — yet commit under one service generation and one receipt;
 - audit existing lightpaths after topology, spectrum, loss-model or regenerator changes.
 
 All decisions are deterministic. A plan records the exact topology, spectrum, impairment and inventory revisions used to create it. The reservation layer rejects a stale plan instead of silently committing it against changed resources. Spectrum claims have owners, generations and transaction phases, so replayed release messages cannot erase a newer incarnation of a service.
@@ -20,6 +21,7 @@ python -m unittest discover -s tests -v
 python -m opticrange validate examples/diamond-v1.json
 python -m opticrange run examples/continuous-v1.json --state var/demo-state
 python -m opticrange run examples/protected-v1.json --state var/protected-state
+python -m opticrange run examples/bidirectional-v1.json --state var/bidirectional-state
 python -m opticrange audit examples/change-audit-v1.json --state var/protected-state
 ```
 
@@ -32,6 +34,8 @@ A topology document contains `nodes`, directed `spans`, a grid and optional rege
 Slots use half-open intervals `[start, end)`. A payload of width `w` with guard `g` occupies `w + 2g` slots, while the returned payload interval excludes the guards. Adjacent allocations are valid only when their occupied intervals do not overlap. Reserved grid bands participate in every free-space calculation.
 
 Transparent sections are checked independently. Loss is recomputed from the pinned topology and the selected impairment-policy version; a saved aggregate is evidence, not authority. At a regeneration boundary the signal may change slots, but payload width remains constant and the selected node must have an available regenerator of the requested capability.
+
+A demand marked `"bidirectional": true` establishes both endpoint directions as one service. Each direction is planned on its own and must independently satisfy continuity, loss and protection contracts; the reverse direction is searched with the forward direction's spectrum intervals and regenerator units tentatively applied, so the two directions never claim the same slots on a shared span or overdraw a regenerator pool. Both directions share the demand id, so every claim of the service — up to four paths when protection is enabled — belongs to one owner and one generation. If any direction or its backup fails to prepare, the whole transaction rolls back; release, recovery and audit always treat the bundle as a unit and never leave a one-direction fragment behind. Audit findings on reverse-direction paths carry a `reverse:` role prefix.
 
 ## State and recovery
 
