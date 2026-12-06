@@ -8,6 +8,7 @@ from typing import Mapping
 
 from .errors import OpticRangeError, ValidationError
 from .fiber import FiberSpan
+from .delay import DelayPolicy
 from .impairment import BudgetPolicy
 from .routing import Demand
 from .service import NetworkService, load_network
@@ -76,6 +77,17 @@ class ScenarioRunner:
             budget = BudgetPolicy.from_dict(raw)
             self.service.change_budget(budget)
             return {"budget_policy_identity": budget.identity, "version": budget.version}
+        if operation == "delay_update":
+            raw = step.get("delay")
+            if not isinstance(raw, Mapping):
+                raise ValidationError("delay_update requires delay object")
+            delay_policy = DelayPolicy.from_dict(raw)
+            self.service.change_delay_policy(delay_policy)
+            return {
+                "delay_policy_identity": delay_policy.identity,
+                "version": delay_policy.version,
+                "revision": delay_policy.revision,
+            }
         if operation == "audit":
             return self.service.audit(self._last_change if step.get("since_last_change", True) else None).to_dict()
         if operation == "inspect":

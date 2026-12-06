@@ -8,7 +8,7 @@ from opticrange.reservation import ReservationLedger
 from opticrange.routing import Demand
 from opticrange.spectrum import SpectrumState
 
-from tests.fixtures import budget, grid, regenerators, service, topology
+from tests.fixtures import budget, delay_policy, grid, regenerators, service, topology
 
 
 class InjectedFailure(RuntimeError):
@@ -34,6 +34,7 @@ class InterleavingTests(unittest.TestCase):
                 regenerators(),
                 state_dir=directory,
                 failpoint=fail,
+                delay_policy=delay_policy(),
             )
             with self.assertRaises(InjectedFailure):
                 ledger.reserve(plan)
@@ -49,6 +50,7 @@ class InterleavingTests(unittest.TestCase):
             app.budget,
             SpectrumState(grid()),
             RegeneratorPool({}),
+            delay_policy=delay_policy(),
         )
         with self.assertRaises(Exception):
             empty.reserve(plan)

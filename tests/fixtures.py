@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from opticrange.delay import DelayPolicy
 from opticrange.fiber import FiberSpan, Node, Topology
 from opticrange.impairment import BudgetPolicy, RegeneratorPool
 from opticrange.service import NetworkDefinition, NetworkService
@@ -53,7 +54,22 @@ def regenerators() -> RegeneratorPool:
     return RegeneratorPool({"E": {"default": 2}, "F": {"default": 1}})
 
 
+def delay_policy() -> DelayPolicy:
+    return DelayPolicy(
+        version="test-delay-v1",
+        fiber_delay_us_per_km=5.0,
+        node_processing_delay_us=1.0,
+        regeneration_delay_us=8.0,
+    )
+
+
 def service(state_dir=None) -> NetworkService:
     pool = regenerators()
-    definition = NetworkDefinition(topology(), grid(), pool.snapshot(), budget())
+    definition = NetworkDefinition(
+        topology(),
+        grid(),
+        pool.snapshot(),
+        budget(),
+        delay_policy(),
+    )
     return NetworkService(definition, state_dir=state_dir)

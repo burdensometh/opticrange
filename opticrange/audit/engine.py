@@ -6,8 +6,9 @@ from collections import Counter
 from typing import Iterable
 
 from ..errors import RepairPreconditionFailed, TopologyError
+from ..delay import evaluate_contract, first_waypoint_violation
 from ..fiber import Topology, TopologyChange
-from ..impairment import BudgetPolicy, evaluate_path
+from ..impairment import evaluate_path
 from ..reservation import ReservationLedger, ReservationRecord
 from ..spectrum import ClaimPhase
 from .impact import ImpactIndex
@@ -25,6 +26,10 @@ class AuditEngine:
         budget = self.ledger.budget
         roles_seen: dict[str, set[str]] = {}
         for plan in record.plans:
+            # The ordered relay contract is checked against the committed node
+            # sequence regardless of fiber damage, so the audit can always name
+            # the first relay position that is no longer reached in order.
+            findings.extend(self._waypoint_findings(record, plan))
             missing = tuple(span for span in plan.span_ids if span not in topology.spans)
             disabled = tuple(
                 span for span in plan.span_ids if span in topology.spans and not topology.spans[span].enabled
@@ -98,6 +103,15 @@ class AuditEngine:
                         actual=budget.identity,
                     )
                 )
+            # Delay is recomputed from current span lengths only once the full
+            # span sequence still resolves in the live topology.
+            findings.extend(
+                self._delay_findings(
+                    record,
+                    plan,
+                    plan.regeneration_nodes,
+                )
+            )
             role_risks: set[str] = set()
             for span_id in plan.span_ids:
                 span = topology.spans[span_id]
@@ -118,6 +132,89 @@ class AuditEngine:
                         shared,
                     )
                 )
+        return findings
+
+    def _waypoint_findings(self, record: ReservationRecord, plan) -> list[AuditFinding]:
+        """Locate the first required relay station not reached in order.
+
+        This only inspects the committed node sequence, so it remains valid
+        after a span removal that makes the route physically unresolvable.
+        """
+
+        findings: list[AuditFinding] = []
+        demand = plan.demand
+        if not demand.waypoints:
+            return findings
+        violation_index = first_waypoint_violation(plan.node_ids, demand.waypoint_contract)
+        if violation_index is not None:
+            waypoint = demand.waypoints[violation_index]
+            findings.append(
+                AuditFinding(
+                    "waypoint_order_violation",
+                    FindingSeverity.CRITICAL,
+                    record.service_id,
+                    record.generation,
+                    plan.role,
+                    "the committed lightpath no longer reaches the required relay station at this position",
+                    (f"index:{violation_index}", f"waypoint:{waypoint}"),
+                    expected=waypoint,
+                    actual=list(plan.node_ids),
+                )
+            )
+        return findings
+
+    def _delay_findings(
+        self,
+        record: ReservationRecord,
+        plan,
+        regeneration_nodes: tuple[str, ...],
+    ) -> list[AuditFinding]:
+        """Recompute end-to-end latency from the current topology and policy.
+
+        The audit never trusts a saved delay aggregate: latency is recomputed
+        from current span lengths, detours and regeneration sites.
+        """
+
+        findings: list[AuditFinding] = []
+        demand = plan.demand
+        delay_policy = self.ledger.delay_policy
+        evaluation = evaluate_contract(
+            self.ledger.topology,
+            plan.span_ids,
+            plan.node_ids,
+            demand.waypoint_contract,
+            delay_policy,
+            regeneration_nodes=regeneration_nodes,
+            limit_us=demand.max_delay_us,
+        )
+        if plan.delay_policy_identity != delay_policy.identity:
+            findings.append(
+                AuditFinding(
+                    "delay_model_changed",
+                    FindingSeverity.WARNING,
+                    record.service_id,
+                    record.generation,
+                    plan.role,
+                    "delay was recomputed under a different delay policy identity",
+                    plan.span_ids,
+                    expected=plan.delay_policy_identity,
+                    actual=delay_policy.identity,
+                )
+            )
+        if demand.max_delay_us is not None and evaluation.delay_exceeded_by_us > 0:
+            findings.append(
+                AuditFinding(
+                    "delay_limit_violation",
+                    FindingSeverity.CRITICAL,
+                    record.service_id,
+                    record.generation,
+                    plan.role,
+                    "recomputed end-to-end latency exceeds the contractual ceiling",
+                    (f"total_us:{evaluation.ledger.total_delay_us}", f"limit_us:{demand.max_delay_us}"),
+                    expected=demand.max_delay_us,
+                    actual=evaluation.ledger.total_delay_us,
+                )
+            )
         return findings
 
     def _resource_findings(self, records: Iterable[ReservationRecord]) -> tuple[list[AuditFinding], list[RepairAction], int]:
@@ -303,6 +400,8 @@ class AuditEngine:
             repair_plan=repair_plan,
             checked_services=len(records),
             checked_claims=checked_claims,
+            delay_policy_identity=self.ledger.delay_policy.identity,
+            delay_policy_revision=self.ledger.delay_policy.revision,
         )
 
     def apply_safe_releases(self, plan: RepairPlan) -> tuple[dict[str, object], ...]:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .audit import AuditEngine, AuditReport
+from .delay import DelayPolicy
 from .errors import ValidationError
 from .fiber import FiberSpan, Topology, TopologyChange, TopologyStore
 from .impairment import BudgetPolicy, RegeneratorPool, RegeneratorSnapshot
@@ -21,6 +22,11 @@ class NetworkDefinition:
     grid: GridSpec
     regenerators: RegeneratorSnapshot
     budget: BudgetPolicy
+    delay_policy: DelayPolicy = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.delay_policy is None:
+            object.__setattr__(self, "delay_policy", DelayPolicy())
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -29,6 +35,7 @@ class NetworkDefinition:
             "grid": self.grid.to_dict(),
             "regenerators": self.regenerators.to_dict(),
             "budget": self.budget.to_dict(),
+            "delay": self.delay_policy.to_dict(),
         }
 
 
@@ -40,6 +47,7 @@ def load_network(raw: Mapping[str, object]) -> NetworkDefinition:
     grid_raw = network.get("grid", {})
     regenerators_raw = network.get("regenerators", {"capacities": {}, "claims": [], "revision": 1})
     budget_raw = network.get("budget", {})
+    delay_raw = network.get("delay", {})
     if not isinstance(topology_raw, Mapping):
         raise ValidationError("network topology must be an object")
     if not isinstance(grid_raw, Mapping):
@@ -48,6 +56,8 @@ def load_network(raw: Mapping[str, object]) -> NetworkDefinition:
         raise ValidationError("network regenerators must be an object")
     if not isinstance(budget_raw, Mapping):
         raise ValidationError("network budget must be an object")
+    if not isinstance(delay_raw, Mapping):
+        raise ValidationError("network delay policy must be an object")
     if "format" not in regenerators_raw:
         regenerators_raw = {
             "format": "opticrange-regenerators-v1",
@@ -60,6 +70,7 @@ def load_network(raw: Mapping[str, object]) -> NetworkDefinition:
         grid=GridSpec.from_dict(grid_raw),
         regenerators=RegeneratorSnapshot.from_dict(regenerators_raw),
         budget=BudgetPolicy.from_dict(budget_raw),
+        delay_policy=DelayPolicy.from_dict(delay_raw),
     )
 
 
@@ -80,6 +91,7 @@ class NetworkService:
                 definition.budget,
                 spectrum,
                 regenerators,
+                delay_policy=definition.delay_policy,
             )
         else:
             self.ledger = ReservationLedger.open(
@@ -88,6 +100,7 @@ class NetworkService:
                 spectrum,
                 regenerators,
                 state_dir,
+                delay_policy=definition.delay_policy,
             )
 
     @property
@@ -98,12 +111,17 @@ class NetworkService:
     def budget(self) -> BudgetPolicy:
         return self.ledger.budget
 
+    @property
+    def delay_policy(self) -> DelayPolicy:
+        return self.ledger.delay_policy
+
     def planner(self) -> LightpathPlanner:
         return LightpathPlanner(
             self.topology,
             self.ledger.spectrum.snapshot(),
             self.ledger.regenerators.snapshot(),
             self.budget,
+            self.ledger.delay_policy,
         )
 
     def plan(self, demand: Demand) -> LightpathPlan | PlanPair:
@@ -137,6 +155,9 @@ class NetworkService:
     def change_budget(self, budget: BudgetPolicy) -> None:
         self.ledger.replace_budget(budget)
 
+    def change_delay_policy(self, delay_policy: DelayPolicy) -> None:
+        self.ledger.replace_delay_policy(delay_policy)
+
     def audit(self, change: TopologyChange | None = None) -> AuditReport:
         return AuditEngine(self.ledger).run(change)
 
@@ -146,6 +167,7 @@ class NetworkService:
             "spectrum": self.ledger.spectrum.snapshot().to_dict(),
             "regenerators": self.ledger.regenerators.snapshot().to_dict(),
             "budget": self.budget.to_dict(),
+            "delay": self.ledger.delay_policy.to_dict(),
             "ledger_revision": self.ledger.revision,
             "records": [item.to_dict() for item in self.ledger.records],
         }

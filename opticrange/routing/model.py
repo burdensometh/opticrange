@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from ..codec import digest
+from ..delay import DelayLedger, DelayPolicy, WaypointContract, WaypointVisit
 from ..errors import ValidationError
 from ..impairment import PathProof, SectionProof
 from ..spectrum import SlotRange
@@ -24,6 +25,8 @@ class Demand:
     protection: str = "none"
     max_hops: int = 12
     candidate_limit: int = 32
+    waypoints: tuple[str, ...] = ()
+    max_delay_us: float | None = None
     metadata: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
@@ -37,6 +40,10 @@ class Demand:
             raise ValidationError("protection must be none, link or srlg")
         if self.max_hops < 1 or self.candidate_limit < 1:
             raise ValidationError("path limits must be positive")
+        if any(not item or item.strip() != item for item in self.waypoints):
+            raise ValidationError("waypoint ids must be non-empty trimmed strings")
+        if self.max_delay_us is not None and self.max_delay_us <= 0:
+            raise ValidationError("max_delay_us must be positive when supplied")
         keys = [key for key, _ in self.metadata]
         if keys != sorted(set(keys)):
             raise ValidationError("demand metadata keys must be sorted and unique")
@@ -44,6 +51,10 @@ class Demand:
     @property
     def occupied_slots(self) -> int:
         return self.payload_slots + 2 * self.guard_slots
+
+    @property
+    def waypoint_contract(self) -> WaypointContract:
+        return WaypointContract(self.waypoints)
 
     @property
     def identity(self) -> str:
@@ -62,6 +73,8 @@ class Demand:
             "protection": self.protection,
             "max_hops": self.max_hops,
             "candidate_limit": self.candidate_limit,
+            "waypoints": list(self.waypoints),
+            "max_delay_us": self.max_delay_us,
             "metadata": dict(self.metadata),
         }
 
@@ -70,6 +83,8 @@ class Demand:
         metadata = raw.get("metadata", {})
         if not isinstance(metadata, Mapping):
             raise ValidationError("demand metadata must be an object")
+        contract = WaypointContract.from_value(raw.get("waypoints"))
+        raw_limit = raw.get("max_delay_us")
         return cls(
             id=str(raw.get("id", "")),
             source=str(raw.get("source", "")),
@@ -82,6 +97,8 @@ class Demand:
             protection=str(raw.get("protection", "none")),
             max_hops=int(raw.get("max_hops", 12)),
             candidate_limit=int(raw.get("candidate_limit", 32)),
+            waypoints=contract.waypoints,
+            max_delay_us=float(raw_limit) if raw_limit is not None else None,
             metadata=tuple(sorted((str(key), str(value)) for key, value in metadata.items())),
         )
 
@@ -137,6 +154,7 @@ class SearchStats:
     rejected_topology: int = 0
     rejected_budget: int = 0
     rejected_spectrum: int = 0
+    rejected_delay: int = 0
     interval_scans: int = 0
     expanded_states: int = 0
 
@@ -146,6 +164,7 @@ class SearchStats:
             self.rejected_topology + other.rejected_topology,
             self.rejected_budget + other.rejected_budget,
             self.rejected_spectrum + other.rejected_spectrum,
+            self.rejected_delay + other.rejected_delay,
             self.interval_scans + other.interval_scans,
             self.expanded_states + other.expanded_states,
         )
@@ -156,6 +175,7 @@ class SearchStats:
             "rejected_topology": self.rejected_topology,
             "rejected_budget": self.rejected_budget,
             "rejected_spectrum": self.rejected_spectrum,
+            "rejected_delay": self.rejected_delay,
             "interval_scans": self.interval_scans,
             "expanded_states": self.expanded_states,
         }
@@ -167,6 +187,7 @@ class SearchStats:
             int(raw.get("rejected_topology", 0)),
             int(raw.get("rejected_budget", 0)),
             int(raw.get("rejected_spectrum", 0)),
+            int(raw.get("rejected_delay", 0)),
             int(raw.get("interval_scans", 0)),
             int(raw.get("expanded_states", 0)),
         )
@@ -180,6 +201,8 @@ class LightpathPlan:
     node_ids: tuple[str, ...]
     sections: tuple[PlanSection, ...]
     proof: PathProof
+    delay_ledger: DelayLedger
+    waypoint_visits: tuple[WaypointVisit, ...]
     topology_revision: int
     topology_identity: str
     spectrum_revision: int
@@ -187,6 +210,8 @@ class LightpathPlan:
     regenerator_revision: int
     regenerator_identity: str
     budget_policy_identity: str
+    delay_policy_revision: int
+    delay_policy_identity: str
     stats: SearchStats
     explanation: tuple[str, ...]
 
@@ -202,10 +227,22 @@ class LightpathPlan:
             raise ValidationError("plan endpoints do not match demand")
         if not self.proof.feasible:
             raise ValidationError("cannot construct a plan from an infeasible proof")
+        required = tuple(self.demand.waypoints)
+        visited = tuple(item.waypoint for item in self.waypoint_visits)
+        if visited != required:
+            raise ValidationError("plan relay visits do not satisfy the ordered waypoint contract")
+        if self.demand.max_delay_us is not None and (
+            self.delay_ledger.total_delay_us > self.demand.max_delay_us + 1e-9
+        ):
+            raise ValidationError("cannot construct a plan that exceeds the end-to-end delay ceiling")
 
     @property
     def regeneration_nodes(self) -> tuple[str, ...]:
         return self.proof.regeneration_nodes
+
+    @property
+    def total_delay_us(self) -> float:
+        return self.delay_ledger.total_delay_us
 
     @property
     def identity(self) -> str:
@@ -229,6 +266,8 @@ class LightpathPlan:
             "node_ids": list(self.node_ids),
             "sections": [item.to_dict() for item in self.sections],
             "proof": self.proof.to_dict(),
+            "delay_ledger": self.delay_ledger.to_dict(),
+            "waypoint_visits": [item.to_dict() for item in self.waypoint_visits],
             "topology_revision": self.topology_revision,
             "topology_identity": self.topology_identity,
             "spectrum_revision": self.spectrum_revision,
@@ -236,6 +275,8 @@ class LightpathPlan:
             "regenerator_revision": self.regenerator_revision,
             "regenerator_identity": self.regenerator_identity,
             "budget_policy_identity": self.budget_policy_identity,
+            "delay_policy_revision": self.delay_policy_revision,
+            "delay_policy_identity": self.delay_policy_identity,
             "stats": self.stats.to_dict(),
             "explanation": list(self.explanation),
         }
@@ -245,6 +286,8 @@ class LightpathPlan:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "LightpathPlan":
+        delay_raw = raw.get("delay_ledger")
+        fallback_policy = DelayPolicy()
         return cls(
             demand=Demand.from_dict(raw["demand"]),
             role=str(raw["role"]),
@@ -252,6 +295,14 @@ class LightpathPlan:
             node_ids=tuple(str(item) for item in raw["node_ids"]),
             sections=tuple(PlanSection.from_dict(item) for item in raw["sections"]),
             proof=PathProof.from_dict(raw["proof"]),
+            delay_ledger=(
+                DelayLedger.from_dict(delay_raw)
+                if isinstance(delay_raw, Mapping)
+                else DelayLedger(fallback_policy.version, 0, 0.0, 0.0, 0.0, 0.0, ())
+            ),
+            waypoint_visits=tuple(
+                WaypointVisit.from_dict(item) for item in raw.get("waypoint_visits", [])
+            ),
             topology_revision=int(raw["topology_revision"]),
             topology_identity=str(raw["topology_identity"]),
             spectrum_revision=int(raw["spectrum_revision"]),
@@ -259,6 +310,10 @@ class LightpathPlan:
             regenerator_revision=int(raw["regenerator_revision"]),
             regenerator_identity=str(raw["regenerator_identity"]),
             budget_policy_identity=str(raw["budget_policy_identity"]),
+            delay_policy_revision=int(raw.get("delay_policy_revision", fallback_policy.revision)),
+            delay_policy_identity=str(
+                raw.get("delay_policy_identity", fallback_policy.identity)
+            ),
             stats=SearchStats.from_dict(raw.get("stats", {})),
             explanation=tuple(str(item) for item in raw.get("explanation", [])),
         )

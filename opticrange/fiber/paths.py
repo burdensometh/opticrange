@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import heapq
+from itertools import product
 from typing import Callable, Iterable
 
 from ..errors import NoRouteError, ValidationError
@@ -135,3 +136,97 @@ def require_path(*args: object, **kwargs: object) -> PathCandidate:
     if not candidates:
         raise NoRouteError("no directed path satisfies the topology exclusions")
     return candidates[0]
+
+
+def enumerate_waypoint_paths(
+    topology: Topology,
+    source: str,
+    target: str,
+    waypoints: Iterable[str],
+    *,
+    limit: int = 32,
+    max_hops: int = 12,
+    forbidden_spans: Iterable[str] = (),
+    forbidden_srlgs: Iterable[str] = (),
+    forbidden_lineages: Iterable[str] = (),
+) -> tuple[PathCandidate, ...]:
+    """Enumerate loop-free paths that visit ordered relay stations in sequence.
+
+    The route is split into consecutive legs ``source -> w0 -> w1 -> ... ->
+    target``. Each leg is a simple path; concatenated legs are retained only
+    when the full route is loop-free, so a relay detour cannot silently revisit
+    a node. Ordering is intrinsic: the second leg cannot start before the first
+    relay station is reached.
+    """
+
+    checkpoints = (source, *waypoints, target)
+    if any(node not in topology.nodes for node in checkpoints):
+        raise NoRouteError(f"unknown endpoint or relay on route {source}->{target}")
+    if limit < 1 or max_hops < 1:
+        raise ValidationError("path limit and max_hops must be positive")
+    if not waypoints:
+        return enumerate_paths(
+            topology,
+            source,
+            target,
+            limit=limit,
+            max_hops=max_hops,
+            forbidden_spans=forbidden_spans,
+            forbidden_srlgs=forbidden_srlgs,
+            forbidden_lineages=forbidden_lineages,
+        )
+    # Enumerate a bounded number of simple paths per leg, then keep every
+    # loop-free concatenation that fits the global hop budget.
+    per_leg_limit = max(limit, 8)
+    legs: list[tuple[PathCandidate, ...]] = []
+    for leg_source, leg_target in zip(checkpoints, checkpoints[1:]):
+        leg_paths = enumerate_paths(
+            topology,
+            leg_source,
+            leg_target,
+            limit=per_leg_limit,
+            max_hops=max_hops,
+            forbidden_spans=forbidden_spans,
+            forbidden_srlgs=forbidden_srlgs,
+            forbidden_lineages=forbidden_lineages,
+        )
+        if not leg_paths:
+            return ()
+        legs.append(leg_paths)
+    candidates: dict[tuple[str, ...], PathCandidate] = {}
+    seen_nodes: set[str]
+    for combination in product(*legs):
+        span_ids: tuple[str, ...] = ()
+        nodes: tuple[str, ...] = (source,)
+        seen_nodes = {source}
+        loop_free = True
+        for leg in combination:
+            # The shared checkpoint node is already present in nodes.
+            for span_id in leg.spans:
+                span = topology.spans[span_id]
+                if span.target in seen_nodes:
+                    loop_free = False
+                    break
+                seen_nodes.add(span.target)
+                span_ids = (*span_ids, span_id)
+                nodes = (*nodes, span.target)
+            if not loop_free:
+                break
+        if not loop_free or len(span_ids) > max_hops:
+            continue
+        candidates[span_ids] = _candidate(topology, source, target, span_ids)
+    ordered = sorted(candidates.values(), key=lambda item: item.stable_key)[:limit]
+    return tuple(
+        PathCandidate(
+            item.source,
+            item.target,
+            item.spans,
+            item.nodes,
+            item.length_km,
+            item.raw_loss_db,
+            item.srlgs,
+            item.lineages,
+            index,
+        )
+        for index, item in enumerate(ordered, 1)
+    )

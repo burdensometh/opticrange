@@ -8,6 +8,7 @@ from typing import Callable, Iterable
 
 from ..codec import digest
 from ..errors import ReservationConflict, StalePlan, ValidationError
+from ..delay import DelayPolicy
 from ..fiber import Topology
 from ..impairment import (
     BudgetPolicy,
@@ -60,9 +61,11 @@ class ReservationLedger:
         *,
         state_dir: str | Path | None = None,
         failpoint: Failpoint | None = None,
+        delay_policy: DelayPolicy | None = None,
     ) -> None:
         self.topology = topology
         self.budget = budget
+        self.delay_policy = delay_policy if delay_policy is not None else DelayPolicy()
         self.spectrum = spectrum
         self.regenerators = regenerators
         self.revision = 1
@@ -121,6 +124,11 @@ class ReservationLedger:
             stale.append("regenerators")
         if plan.budget_policy_identity != self.budget.identity:
             stale.append("budget_policy")
+        if (
+            plan.delay_policy_revision != self.delay_policy.revision
+            or plan.delay_policy_identity != self.delay_policy.identity
+        ):
+            stale.append("delay_policy")
         if stale:
             raise StalePlan("plan is stale for " + ", ".join(stale))
         self.topology.verify_path(plan.span_ids, plan.demand.source, plan.demand.target)
@@ -330,6 +338,11 @@ class ReservationLedger:
     def replace_budget(self, budget: BudgetPolicy) -> None:
         self.budget = budget
 
+    def replace_delay_policy(self, delay_policy: DelayPolicy) -> None:
+        if delay_policy.revision < self.delay_policy.revision:
+            raise ValidationError("cannot replace delay policy with an older revision")
+        self.delay_policy = delay_policy
+
     def save(self) -> None:
         self._persist()
 
@@ -343,6 +356,7 @@ class ReservationLedger:
         state_dir: str | Path,
         *,
         failpoint: Failpoint | None = None,
+        delay_policy: DelayPolicy | None = None,
     ) -> "ReservationLedger":
         store = ReservationStore(state_dir)
         loaded = store.load()
@@ -354,6 +368,7 @@ class ReservationLedger:
                 regenerators,
                 state_dir=state_dir,
                 failpoint=failpoint,
+                delay_policy=delay_policy,
             )
             ledger._persist()
             return ledger
@@ -365,6 +380,7 @@ class ReservationLedger:
             RegeneratorPool.from_snapshot(regenerator_snapshot),
             state_dir=state_dir,
             failpoint=failpoint,
+            delay_policy=delay_policy,
         )
         ledger.revision = revision
         ledger.sequence = sequence

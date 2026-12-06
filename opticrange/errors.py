@@ -30,6 +30,14 @@ class BudgetExceeded(OpticRangeError):
     code = "budget_exceeded"
 
 
+class DelayLimitExceeded(OpticRangeError):
+    code = "delay_limit_exceeded"
+
+
+class WaypointViolation(OpticRangeError):
+    code = "waypoint_violation"
+
+
 class RegeneratorUnavailable(OpticRangeError):
     code = "regenerator_unavailable"
 

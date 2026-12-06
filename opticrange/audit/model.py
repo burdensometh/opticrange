@@ -119,6 +119,8 @@ class AuditReport:
     repair_plan: RepairPlan
     checked_services: int
     checked_claims: int
+    delay_policy_identity: str = ""
+    delay_policy_revision: int = 1
 
     @property
     def healthy(self) -> bool:
@@ -138,6 +140,8 @@ class AuditReport:
             "regenerator_identity": self.regenerator_identity,
             "ledger_revision": self.ledger_revision,
             "budget_policy_identity": self.budget_policy_identity,
+            "delay_policy_identity": self.delay_policy_identity,
+            "delay_policy_revision": self.delay_policy_revision,
             "affected_services": list(self.affected_services),
             "findings": [item.to_dict() for item in self.findings],
             "repair_plan": self.repair_plan.to_dict(),

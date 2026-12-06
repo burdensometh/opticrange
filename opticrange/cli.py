@@ -49,6 +49,8 @@ def command_validate(args: argparse.Namespace) -> object:
         "spans": len(definition.topology.spans),
         "grid_slots": definition.grid.slots,
         "budget_policy_identity": definition.budget.identity,
+        "delay_policy_identity": definition.delay_policy.identity,
+        "delay_policy_revision": definition.delay_policy.revision,
         "demands": demands,
     }
 

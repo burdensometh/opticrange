@@ -1,0 +1,56 @@
+{
+  "format": "opticrange-scenario-v1",
+  "network": {
+    "topology": {
+      "name": "relay-demo",
+      "revision": 1,
+      "nodes": [
+        {"id": "A"},
+        {"id": "B"},
+        {"id": "C"},
+        {"id": "D"},
+        {"id": "E", "regeneration_capable": true}
+      ],
+      "spans": [
+        {"id": "AB", "source": "A", "target": "B", "length_km": 40, "slot_bands": [[0, 64]]},
+        {"id": "BE", "source": "B", "target": "E", "length_km": 50, "slot_bands": [[0, 64]]},
+        {"id": "ED", "source": "E", "target": "D", "length_km": 50, "slot_bands": [[0, 64]]},
+        {"id": "AC", "source": "A", "target": "C", "length_km": 45, "slot_bands": [[0, 64]]},
+        {"id": "CD", "source": "C", "target": "D", "length_km": 45, "slot_bands": [[0, 64]]}
+      ]
+    },
+    "grid": {"slots": 64, "reserved": []},
+    "regenerators": {"capacities": {"E": {"default": 2}}, "claims": [], "revision": 1},
+    "budget": {
+      "version": "relay-budget-v1",
+      "max_section_loss_db": 26,
+      "max_section_length_km": 100,
+      "launch_osnr_db": 32,
+      "min_osnr_db": 12
+    },
+    "delay": {
+      "version": "relay-delay-v1",
+      "fiber_delay_us_per_km": 5.0,
+      "node_processing_delay_us": 1.0,
+      "regeneration_delay_us": 8.0,
+      "revision": 1
+    }
+  },
+  "steps": [
+    {
+      "op": "reserve",
+      "demand": {
+        "id": "relay-101",
+        "source": "A",
+        "target": "D",
+        "payload_slots": 4,
+        "guard_slots": 1,
+        "allow_regeneration": true,
+        "waypoints": ["B", "E"],
+        "max_delay_us": 1000.0
+      }
+    },
+    {"op": "audit"},
+    {"op": "inspect"}
+  ]
+}
