@@ -16,6 +16,7 @@ from ..impairment import (
 )
 from ..spectrum import SpectrumSnapshot, SpectrumState, first_fit
 from .model import Demand, LightpathPlan, PlanPair, PlanSection, SearchStats
+from .search import SearchCounters, budget_aware_candidates, has_route
 
 
 class LightpathPlanner:
@@ -88,18 +89,37 @@ class LightpathPlanner:
         forbidden_srlgs: Iterable[str] = (),
         forbidden_lineages: Iterable[str] = (),
     ) -> LightpathPlan:
-        paths = self._paths(
-            demand,
+        if not has_route(
+            self.topology,
+            demand.source,
+            demand.target,
+            max_hops=demand.max_hops,
             forbidden_spans=forbidden_spans,
             forbidden_srlgs=forbidden_srlgs,
             forbidden_lineages=forbidden_lineages,
-        )
-        if not paths:
+        ):
             raise NoRouteError(f"no path for {demand.source}->{demand.target}")
+        counters = SearchCounters()
         rejected_budget = 0
         rejected_spectrum = 0
         scans = 0
-        for path in paths:
+        ordinal = 0
+        candidates = budget_aware_candidates(
+            self.topology,
+            demand.source,
+            demand.target,
+            limit=demand.candidate_limit,
+            max_hops=demand.max_hops,
+            policy=self.budget,
+            forbidden_spans=forbidden_spans,
+            forbidden_srlgs=forbidden_srlgs,
+            forbidden_lineages=forbidden_lineages,
+            allow_regeneration=False,
+            counters=counters,
+        )
+        for raw_path in candidates:
+            ordinal += 1
+            path = replace(raw_path, ordinal=ordinal)
             proof = evaluate_path(self.topology, path.spans, self.budget)
             if not proof.feasible:
                 rejected_budget += 1
@@ -122,11 +142,11 @@ class LightpathPlanner:
                 False,
             )
             stats = SearchStats(
-                candidate_paths=len(paths),
+                candidate_paths=ordinal,
                 rejected_budget=rejected_budget,
                 rejected_spectrum=rejected_spectrum,
                 interval_scans=scans,
-                expanded_states=len(paths),
+                expanded_states=counters.expanded_states,
             )
             explanation = (
                 f"selected path ordinal {path.ordinal} by length, hop count and stable span identity",
@@ -134,7 +154,7 @@ class LightpathPlanner:
                 f"transparent section satisfies {self.budget.version}",
             )
             return self._make_plan(demand, role, path, proof, (section,), stats, explanation)
-        if rejected_budget == len(paths):
+        if rejected_spectrum == 0:
             raise BudgetExceeded("all candidate paths exceed transparent budget")
         raise SpectrumUnavailable("no continuous interval is free on a budget-feasible path")
 
@@ -147,19 +167,39 @@ class LightpathPlanner:
         forbidden_srlgs: Iterable[str] = (),
         forbidden_lineages: Iterable[str] = (),
     ) -> LightpathPlan:
-        paths = self._paths(
-            demand,
+        if not has_route(
+            self.topology,
+            demand.source,
+            demand.target,
+            max_hops=demand.max_hops,
             forbidden_spans=forbidden_spans,
             forbidden_srlgs=forbidden_srlgs,
             forbidden_lineages=forbidden_lineages,
-        )
-        if not paths:
+        ):
             raise NoRouteError(f"no path for {demand.source}->{demand.target}")
         capable = self.regenerators.capable_nodes(demand.regenerator_capability)
+        counters = SearchCounters()
         rejected_budget = 0
         rejected_spectrum = 0
         scans = 0
-        for path in paths:
+        ordinal = 0
+        candidates = budget_aware_candidates(
+            self.topology,
+            demand.source,
+            demand.target,
+            limit=demand.candidate_limit,
+            max_hops=demand.max_hops,
+            policy=self.budget,
+            forbidden_spans=forbidden_spans,
+            forbidden_srlgs=forbidden_srlgs,
+            forbidden_lineages=forbidden_lineages,
+            capable_nodes=capable,
+            allow_regeneration=True,
+            counters=counters,
+        )
+        for raw_path in candidates:
+            ordinal += 1
+            path = replace(raw_path, ordinal=ordinal)
             proof = split_feasible_sections(self.topology, path.spans, self.budget, capable)
             if proof is None:
                 rejected_budget += 1
@@ -193,11 +233,11 @@ class LightpathPlanner:
                 rejected_spectrum += 1
                 continue
             stats = SearchStats(
-                candidate_paths=len(paths),
+                candidate_paths=ordinal,
                 rejected_budget=rejected_budget,
                 rejected_spectrum=rejected_spectrum,
                 interval_scans=scans,
-                expanded_states=len(paths) + len(proof.sections),
+                expanded_states=counters.expanded_states,
             )
             explanation = (
                 f"selected path ordinal {path.ordinal} with {len(proof.sections)} transparent sections",
@@ -205,7 +245,7 @@ class LightpathPlanner:
                 "each section has its own continuous interval and may change frequency only at regeneration",
             )
             return self._make_plan(demand, role, path, proof, tuple(sections), stats, explanation)
-        if rejected_budget == len(paths):
+        if rejected_spectrum == 0:
             raise BudgetExceeded("no candidate path can be split across available regenerators")
         raise SpectrumUnavailable("no per-section interval assignment is available")
 

@@ -54,4 +54,10 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 
 The native test suite includes direct positive and negative cases for all workflows. `scripts/benchmark.py` builds a deterministic sparse topology and fragmented grid, then reports candidate paths, interval scans and elapsed time. It also runs an independent small-instance enumerator; performance numbers are reported only when the optimized result matches the reference result.
 
+### Budget-aware dense search
+
+`routing/search.py` fuses canonical path enumeration with the impairment state. Each search state carries the accumulated length, loss and noise of the transparent section currently open since the last regeneration boundary, and regeneration-capable nodes are explicit reset transitions. A branch is pruned only when its open section has crossed a monotone hard limit (section length is always monotone; loss and OSNR are monotone when every span has non-negative net loss, the normal case) and can therefore neither close at the current node nor recover by extension. Branches that can recover through a later regenerator are kept, and spectrum is never used for pruning: every emitted path still passes through the unchanged minimum-regenerator split and first-fit assignment, so the selected path, intervals and error classification stay identical to the full enumeration reference and the canonical `(length, hops, span identity)` order is preserved. `SearchStats.expanded_states` counts the fused search states actually popped.
+
+`scripts/dense_pruning_bench.py` builds a fixed dense graph in the tight-budget regime and compares the optimized planner against an instrumented unpruned canonical enumeration and the legacy per-path reference pipeline. On the bundled fixed graph (`--nodes 24`, the default) the optimized search expands a few dozen states versus roughly 1.6e5 for full enumeration, and `--nodes 128` stays in the low hundreds while unpruned enumeration cannot reach the first target within its cap.
+
 The examples use documentation node names and synthetic spans. They are safe to run on a developer machine or in an isolated container.
