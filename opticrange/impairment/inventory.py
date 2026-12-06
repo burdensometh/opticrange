@@ -226,6 +226,83 @@ class RegeneratorPool:
             self.revision += 1
         return removed, self.revision
 
+    def claims_for_owner(self, owner: str, generation: int) -> tuple[RegeneratorClaim, ...]:
+        return tuple(
+            item
+            for item in self._claims
+            if item.owner == owner and item.generation == generation
+        )
+
+    def prepare_generation_swap(
+        self,
+        claims: Iterable[RegeneratorClaim],
+        *,
+        owner: str,
+        old_generation: int,
+        expected_revision: int,
+    ) -> tuple[RegeneratorClaim, ...]:
+        """Adjudicate the new generation's regenerator units against shared pools.
+
+        The replaced generation's own claims are freed by the swap, so capacity is
+        checked against usage by *other* generations plus the incoming batch.
+        """
+        batch = tuple(claims)
+        if expected_revision != self.revision:
+            raise ReservationConflict(
+                f"regenerator revision changed: expected {expected_revision}, actual {self.revision}"
+            )
+        if any(item.phase is not RegeneratorPhase.PREPARED for item in batch):
+            raise ValidationError("new regenerator claims must be prepared")
+        old_claims = self.claims_for_owner(owner, old_generation)
+        old_units: dict[tuple[str, str], int] = {}
+        for claim in old_claims:
+            key = (claim.node_id, claim.capability)
+            old_units[key] = old_units.get(key, 0) + claim.units
+        additions: dict[tuple[str, str], int] = {}
+        for claim in batch:
+            key = (claim.node_id, claim.capability)
+            additions[key] = additions.get(key, 0) + claim.units
+        for key, units in additions.items():
+            node, capability = key
+            used_by_others = self._used(node, capability) - old_units.get(key, 0)
+            available_after_swap = self.capacities.get(node, {}).get(capability, 0) - used_by_others
+            if available_after_swap < units:
+                raise RegeneratorUnavailable(
+                    f"{node}/{capability}: resize needs {units} units after releasing "
+                    f"generation {old_generation}, available {available_after_swap}"
+                )
+        old_identities = {id(item) for item in old_claims}
+        remaining = [item for item in self._claims if id(item) not in old_identities]
+        remaining.extend(batch)
+        self._claims = remaining
+        self._validate_capacity()
+        self.revision += 1
+        return old_claims
+
+    def rollback_generation_swap(
+        self, transaction_id: str, old_claims: Iterable[RegeneratorClaim]
+    ) -> int:
+        old = tuple(old_claims)
+        self._claims = [
+            item
+            for item in self._claims
+            if not (
+                item.transaction_id == transaction_id
+                and item.phase is RegeneratorPhase.PREPARED
+            )
+        ]
+        present = {
+            (item.node_id, item.owner, item.generation, item.capability, item.transaction_id)
+            for item in self._claims
+        }
+        for claim in old:
+            marker = (claim.node_id, claim.owner, claim.generation, claim.capability, claim.transaction_id)
+            if marker not in present:
+                self._claims.append(claim)
+        self._validate_capacity()
+        self.revision += 1
+        return self.revision
+
     @classmethod
     def from_snapshot(cls, snapshot: RegeneratorSnapshot) -> "RegeneratorPool":
         return cls(snapshot.capacities, snapshot.claims, snapshot.revision)

@@ -11,6 +11,7 @@ from typing import Mapping
 from .codec import read_json
 from .errors import OpticRangeError, ValidationError
 from .reservation import ReservationStore, inspect_journal
+from .resize.history import ResizeHistory
 from .scenario import ScenarioRunner
 from .service import load_network
 
@@ -86,6 +87,7 @@ def command_inspect(args: argparse.Namespace) -> object:
         raise ValidationError("state directory has no state-v1.json")
     spectrum, regenerators, records, revision, sequence = loaded
     journal = inspect_journal(store.events())
+    resize_history = ResizeHistory(args.state).reload()
     return {
         "format": "opticrange-state-inspection-v1",
         "ledger_revision": revision,
@@ -93,6 +95,7 @@ def command_inspect(args: argparse.Namespace) -> object:
         "spectrum": spectrum.to_dict(),
         "regenerators": regenerators.to_dict(),
         "records": [item.to_dict() for item in records],
+        "resize_changes": [item.to_dict() for item in resize_history.records],
         "transaction_stages": store.summarize_transactions(),
         "journal_report": journal.to_dict(),
     }
@@ -110,6 +113,11 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--state", required=True)
     run.add_argument("--keep-going", action="store_true")
     run.set_defaults(handler=command_run)
+    resize = commands.add_parser("resize", help="run a bandwidth-change scenario")
+    resize.add_argument("document")
+    resize.add_argument("--state", required=True)
+    resize.add_argument("--keep-going", action="store_true")
+    resize.set_defaults(handler=command_run)
     audit = commands.add_parser("audit", help="run changes and produce an audit report")
     audit.add_argument("document")
     audit.add_argument("--state", required=True)

@@ -2,11 +2,12 @@
 
 OpticRange is an offline planner for an optical transport network that you own. It models directed fiber spans, flex-grid spectrum, optical loss, finite regenerator pools, committed lightpaths and primary/backup relationships. It never connects to or configures a device.
 
-The planner exposes four complete workflows:
+The planner exposes five complete workflows:
 
 - find a route whose payload and guard bands use one continuous slot interval on every span;
 - split a route at capable nodes when transparent reach is exceeded and permit a new interval after regeneration;
 - reserve a link- or SRLG-disjoint primary/backup pair in one transaction;
+- change only the bandwidth of an existing service, first preserving its route and per-section band center, with atomic scale-up/scale-down adjudication and a queryable change history;
 - audit existing lightpaths after topology, spectrum, loss-model or regenerator changes.
 
 All decisions are deterministic. A plan records the exact topology, spectrum, impairment and inventory revisions used to create it. The reservation layer rejects a stale plan instead of silently committing it against changed resources. Spectrum claims have owners, generations and transaction phases, so replayed release messages cannot erase a newer incarnation of a service.
@@ -39,6 +40,21 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 
 `opticrange inspect STATE` prints reservations, resource owners, regenerators and journal boundaries. `opticrange audit` never mutates state unless `--apply-repair` is supplied together with the audit's exact precondition revision.
 
+## Bandwidth changes (resize)
+
+An existing committed service can change only its payload width (and optionally its guard width). The default `preserve_route_center` strategy keeps the exact working/protection route, section boundaries and regeneration nodes, and recenters every section's payload on its old center with deterministic integer rounding; the new occupied interval is `payload + 2*guard`.
+
+- **Scale-up** checks the widened payload *and* guard interval on every span against current claims (the service's own active generation is the generation being replaced), grid reserved bands and span slot bands. Working path, protection path and the same-generation regenerator inventory are adjudicated together in one swap transaction: the old generation's spectrum/regenerator claims are replaced by the new generation's and the old reservation is recorded `released`. Any conflict, capacity or injected failure rolls the swap back and leaves the old generation active and usable; the attempt is recorded as `rejected`.
+- **Scale-down** releases only the surplus strips `old_occupied − new_occupied` (reported per span as `released`). The narrower new occupied interval still contains the retained guard bands, so the conflict machinery keeps other services and later generations off those guards; the returned outer gaps are freely reusable.
+- Every attempt — `succeeded`, `rejected` and `reopened` — is stored in `resize-changes-v1.json` next to the state snapshot and reports `old_generation`, `new_generation`, the direction, and the per-span actual interval changes (`released`, `added`, `retained_guard`). Reopening a rejected request (`resize_reopen`) creates a linked new attempt; reopening the state directory reloads the whole history.
+
+Scenario steps use `{"op": "resize", "service_id": ..., "payload_slots": ...}` (also accepted as `change_bandwidth`/`bandwidth_change`, with `new_payload_slots`/`bandwidth` field aliases), `{"op": "resize_reopen", "service_id": ...}` and `{"op": "resize_history"}`. The Python surface is `NetworkService.resize_bandwidth(...)` / `.resize_changes(...)` / `.reopen_resize(...)`, `ReservationLedger.resize_bandwidth(...)`, and the `opticrange.resize` / `opticrange.bandwidth` packages (`ResizeRequest`, `ResizeRecord`, `ResizeOutcome`, `ResizeHistory`, `ResizeService`). A full success/rejection/reopen lifecycle is in `examples/resize-v1.json`:
+
+```sh
+python -m opticrange run examples/resize-v1.json --state var/resize-demo-state
+python -m opticrange inspect var/resize-demo-state
+```
+
 ## Packages
 
 | Package | Responsibility |
@@ -48,6 +64,7 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 | `impairment` | loss/OSNR policy, transparent-section proofs and regenerator inventory |
 | `routing` | continuity search, regenerated search, disjoint pairs and deterministic explanations |
 | `reservation` | stale-plan validation, journaling, atomic resource commit, release and recovery |
+| `resize` | preserve-route/center bandwidth changes, joint working/protection/regenerator adjudication, generation swap transactions and queryable success/rejection/reopen history |
 | `audit` | impact indexing, occupancy reconciliation, budget recheck and guarded repair plans |
 
 ## Verification workloads

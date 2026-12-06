@@ -9,6 +9,7 @@ from typing import Mapping
 from .errors import OpticRangeError, ValidationError
 from .fiber import FiberSpan
 from .impairment import BudgetPolicy
+from .resize.model import ResizeRequest
 from .routing import Demand
 from .service import NetworkService, load_network
 
@@ -54,6 +55,43 @@ class ScenarioRunner:
                 str(step.get("service_id", "")),
                 int(generation) if generation is not None else None,
             )
+        if operation in {
+            "resize", "resize_bandwidth", "change_bandwidth", "bandwidth_change",
+            "scale_bandwidth", "scale",
+        }:
+            request = ResizeRequest.from_dict(step)
+            return self.service.resize_bandwidth(
+                request.service_id,
+                request.payload_slots,
+                guard_slots=request.guard_slots,
+                request_id=request.request_id,
+                strategy=request.strategy,
+                reason=request.reason,
+                strict=bool(step.get("strict", False)),
+            )
+        if operation in {"resize_reopen", "reopen_resize", "reopen"}:
+            kwargs: dict[str, object] = {}
+            for key in ("change_id", "request_id", "service_id", "payload_slots", "guard_slots"):
+                if key in step and step[key] is not None:
+                    kwargs[key] = int(step[key]) if key in {"payload_slots", "guard_slots"} else str(step[key])
+            kwargs["strict"] = bool(step.get("strict", False))
+            return self.service.reopen_resize(**kwargs)
+        if operation in {
+            "resize_history", "resize_changes", "change_history",
+            "bandwidth_history", "resize_list",
+        }:
+            service_id = step.get("service_id", step.get("service"))
+            status = step.get("status")
+            return {
+                "format": "opticrange-resize-history-result-v1",
+                "records": self.service.resize_changes(
+                    str(service_id) if service_id is not None else None,
+                    status=str(status) if status is not None else None,
+                ),
+                "requests": self.service.resize_requests(
+                    str(service_id) if service_id is not None else None
+                ),
+            }
         if operation == "topology_update":
             updates = tuple(FiberSpan.from_dict(item) for item in step.get("updates", []))
             removals = tuple(str(item) for item in step.get("removals", []))

@@ -48,3 +48,19 @@ class RecoveryError(OpticRangeError):
 
 class RepairPreconditionFailed(OpticRangeError):
     code = "repair_precondition_failed"
+
+
+class ResizeRejected(OpticRangeError):
+    """A bandwidth change cannot be adjudicated; the active generation is untouched."""
+
+    code = "resize_rejected"
+
+    def __init__(self, message: str, *, change_id: str | None = None) -> None:
+        super().__init__(message)
+        self.change_id = change_id
+
+    def as_dict(self) -> dict[str, object]:
+        value = super().as_dict()
+        if self.change_id is not None:
+            value["change_id"] = self.change_id
+        return value

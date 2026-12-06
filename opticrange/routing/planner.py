@@ -240,3 +240,38 @@ class LightpathPlanner:
 
     def replan_with_demand(self, plan: LightpathPlan, **changes: object) -> LightpathPlan:
         return self.plan(replace(plan.demand, **changes), role=plan.role)
+
+    def assemble_preserved_resize(
+        self,
+        old_plan: LightpathPlan,
+        new_demand: Demand,
+        sections: tuple[PlanSection, ...],
+        proof: PathProof,
+        *,
+        explanation: Iterable[str],
+    ) -> LightpathPlan:
+        """Rebuild a plan on the exact old route with recomputed section intervals.
+
+        Route spans, node sequence, section boundaries and regeneration nodes are
+        preserved; only the bandwidth-driven intervals and pinned revisions change.
+        """
+        path = PathCandidate(
+            source=new_demand.source,
+            target=new_demand.target,
+            spans=old_plan.span_ids,
+            nodes=old_plan.node_ids,
+            length_km=sum(self.topology.spans[item].length_km for item in old_plan.span_ids),
+            raw_loss_db=0.0,
+            srlgs=frozenset(),
+            lineages=frozenset(),
+            ordinal=0,
+        )
+        return self._make_plan(
+            new_demand,
+            old_plan.role,
+            path,
+            proof,
+            sections,
+            old_plan.stats,
+            explanation,
+        )

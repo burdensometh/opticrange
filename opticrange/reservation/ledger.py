@@ -17,6 +17,8 @@ from ..impairment import (
 )
 from ..routing import LightpathPlan, PlanPair
 from ..spectrum import Claim, ClaimPhase, SpectrumState
+from ..resize.history import ResizeHistory
+from ..resize.model import ResizeOutcome, ResizeRequest, ResizeRecord
 from .model import ReservationRecord, ReservationReceipt, ReservationStatus
 from .store import ReservationStore
 
@@ -71,6 +73,7 @@ class ReservationLedger:
         self._active: dict[str, int] = {}
         self._store = ReservationStore(state_dir) if state_dir is not None else None
         self._failpoint = failpoint
+        self.resize_history = ResizeHistory(state_dir)
 
     @property
     def records(self) -> tuple[ReservationRecord, ...]:
@@ -327,6 +330,151 @@ class ReservationLedger:
             raise ValidationError("cannot replace topology with an older revision")
         self.topology = topology
 
+    def resize_bandwidth(
+        self,
+        service_id: str,
+        payload_slots: int | None = None,
+        *,
+        guard_slots: int | None = None,
+        request_id: str | None = None,
+        strategy: str = "preserve_route_center",
+        reason: str = "",
+        strict: bool = False,
+    ) -> ResizeOutcome:
+        """Change only the bandwidth of an active service, preserving route/center.
+
+        Business adjudication failures are recorded as rejected resize records and
+        returned as an outcome with ``status == "rejected"``; pass ``strict=True``
+        to raise :class:`ResizeRejected` instead. Resource transactions are atomic:
+        any failure restores the previous generation and keeps the service usable.
+        """
+        request = ResizeRequest(
+            service_id=service_id,
+            payload_slots=payload_slots,
+            guard_slots=guard_slots,
+            request_id=request_id,
+            strategy=strategy,
+            reason=reason,
+        )
+        from ..resize.engine import execute_resize
+
+        return execute_resize(self, request, strict=strict)
+
+    #: Short alias for callers that name the workflow after the operation.
+    resize = resize_bandwidth
+
+    def reopen_resize(
+        self,
+        *,
+        change_id: str | None = None,
+        request_id: str | None = None,
+        service_id: str | None = None,
+        payload_slots: int | None = None,
+        guard_slots: int | None = None,
+        strict: bool = False,
+    ) -> ResizeOutcome:
+        """Re-run a previously rejected resize attempt under current resources.
+
+        The reopened attempt is a new immutable record linked to the rejected one;
+        the original rejection and every generation/change remain queryable.
+        """
+        source: ResizeRecord | None = None
+        if change_id is not None:
+            source = self.resize_history.get(change_id)
+            if source is None:
+                raise ValidationError(f"unknown resize change id {change_id}")
+        elif request_id is not None:
+            attempts = self.resize_history.by_request(request_id)
+            rejected = [item for item in attempts if not item.ok]
+            source = rejected[-1] if rejected else (attempts[-1] if attempts else None)
+            if source is None:
+                raise ValidationError(f"unknown resize request id {request_id}")
+        elif service_id is not None:
+            attempts = [
+                item
+                for item in self.resize_history.for_service(service_id)
+                if not item.ok
+            ]
+            source = attempts[-1] if attempts else None
+            if source is None:
+                raise ValidationError(f"no rejected resize for service {service_id}")
+        else:
+            raise ValidationError("reopen_resize requires change_id, request_id or service_id")
+        request = ResizeRequest(
+            service_id=source.service_id,
+            payload_slots=(
+                payload_slots
+                if payload_slots is not None
+                else (
+                    source.requested_payload_slots
+                    if source.requested_payload_slots is not None
+                    else source.effective_payload_slots
+                )
+            ),
+            guard_slots=(
+                guard_slots
+                if guard_slots is not None
+                else (
+                    source.requested_guard_slots
+                    if source.requested_guard_slots is not None
+                    else source.effective_guard_slots
+                )
+            ),
+            request_id=source.request_id,
+            strategy=source.strategy,
+            reason=f"reopened from {source.change_id}",
+        )
+        from ..resize.engine import execute_resize
+
+        return execute_resize(
+            self,
+            request,
+            strict=strict,
+            reopened=True,
+            reopens_change_id=source.change_id,
+        )
+
+    def resize_records(
+        self,
+        service_id: str | None = None,
+        *,
+        status: str | None = None,
+    ) -> tuple[ResizeRecord, ...]:
+        records = self.resize_history.records
+        if service_id is not None:
+            records = tuple(item for item in records if item.service_id == service_id)
+        if status is not None:
+            records = tuple(item for item in records if item.status.value == status)
+        return records
+
+    @property
+    def change_history(self) -> ResizeHistory:
+        """Alias for the durable bandwidth-change history registry."""
+        return self.resize_history
+
+    def resize_requests(self, service_id: str | None = None) -> tuple[dict[str, object], ...]:
+        """Group attempts by client request id with latest status and generations."""
+        groups: dict[str, list[ResizeRecord]] = {}
+        for record in self.resize_records(service_id):
+            groups.setdefault(record.request_id or record.change_id, []).append(record)
+        result: list[dict[str, object]] = []
+        for request_id, attempts in groups.items():
+            ordered = tuple(sorted(attempts, key=lambda item: (item.attempt, item.sequence)))
+            latest = ordered[-1]
+            result.append(
+                {
+                    "request_id": request_id,
+                    "service_id": latest.service_id,
+                    "status": latest.status.value,
+                    "reopened_count": sum(1 for item in ordered if item.reopened),
+                    "attempts": [item.to_dict() for item in ordered],
+                    "old_generation": latest.old_generation,
+                    "new_generation": latest.new_generation,
+                    "latest_change_id": latest.change_id,
+                }
+            )
+        return tuple(sorted(result, key=lambda item: str(item["request_id"])))
+
     def replace_budget(self, budget: BudgetPolicy) -> None:
         self.budget = budget
 
@@ -382,5 +530,6 @@ class ReservationLedger:
             ledger.regenerators.abort_transaction(transaction_id)
             ledger.revision += 1
             ledger._event(transaction_id, "recovered_abort", ledger_revision=ledger.revision)
+        ledger.resize_history.reload()
         ledger._persist()
         return ledger

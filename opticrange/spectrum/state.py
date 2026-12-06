@@ -195,6 +195,94 @@ class SpectrumState:
             self.revision += 1
         return removed, self.revision
 
+    def claims_for_owner(self, owner: str, generation: int) -> tuple[Claim, ...]:
+        return tuple(
+            item
+            for item in self._claims
+            if item.owner == owner and item.generation == generation
+        )
+
+    def prepare_generation_swap(
+        self,
+        claims: Iterable[Claim],
+        *,
+        owner: str,
+        old_generation: int,
+        expected_revision: int,
+    ) -> tuple[Claim, ...]:
+        """Validate a new generation and atomically replace the owner's old generation.
+
+        Conflict checks ignore the replaced generation itself: the centered resize
+        intervals may overlap the old allocation (scale-up contains it, scale-down
+        is contained by it). The old claims are returned so the caller can restore
+        them if a later resource stage fails.
+        """
+        batch = tuple(claims)
+        if expected_revision != self.revision:
+            raise ReservationConflict(
+                f"spectrum revision changed: expected {expected_revision}, actual {self.revision}"
+            )
+        if not batch:
+            raise ValidationError("cannot prepare an empty spectrum batch")
+        if any(item.phase is not ClaimPhase.PREPARED for item in batch):
+            raise ValidationError("new claims must be prepared")
+        old_claims = self.claims_for_owner(owner, old_generation)
+        old_keys = {(item.span_id, item.occupied) for item in old_claims}
+        seen: list[Claim] = []
+        for claim in batch:
+            if claim.occupied.end > self.grid.slots:
+                raise SpectrumUnavailable(f"claim for {claim.span_id} exceeds grid")
+            if any(claim.occupied.overlaps(item) for item in self.grid.reserved):
+                raise SpectrumUnavailable(f"claim for {claim.span_id} overlaps reserved grid")
+            for blocker in self.conflicts(claim.span_id, claim.occupied):
+                is_self_generation = (
+                    blocker.blocking_owner == owner
+                    and blocker.blocking_generation == old_generation
+                    and (blocker.span_id, blocker.blocking_range) in old_keys
+                )
+                if is_self_generation:
+                    continue
+                raise SpectrumUnavailable(
+                    f"{claim.span_id} {claim.occupied} conflicts with "
+                    f"{blocker.blocking_owner}@{blocker.blocking_generation}"
+                )
+            if any(
+                previous.span_id == claim.span_id and previous.occupied.overlaps(claim.occupied)
+                for previous in seen
+            ):
+                raise SpectrumUnavailable("claims in one transaction overlap each other")
+            seen.append(claim)
+        old_identities = {id(item) for item in old_claims}
+        remaining = [item for item in self._claims if id(item) not in old_identities]
+        remaining.extend(batch)
+        self._claims = remaining
+        self._claims.sort(key=lambda item: item.key)
+        self._validate_all()
+        self.revision += 1
+        return old_claims
+
+    def rollback_generation_swap(
+        self, transaction_id: str, old_claims: Iterable[Claim]
+    ) -> int:
+        """Remove a swapped-in prepared batch and restore the replaced generation."""
+        old = tuple(old_claims)
+        self._claims = [
+            item
+            for item in self._claims
+            if not (
+                item.transaction_id == transaction_id
+                and item.phase is ClaimPhase.PREPARED
+            )
+        ]
+        present = {item.key for item in self._claims}
+        for claim in old:
+            if claim.key not in present:
+                self._claims.append(claim)
+        self._claims.sort(key=lambda item: item.key)
+        self._validate_all()
+        self.revision += 1
+        return self.revision
+
     @classmethod
     def from_snapshot(cls, snapshot: SpectrumSnapshot) -> "SpectrumState":
         return cls(snapshot.grid, snapshot.claims, snapshot.revision)
