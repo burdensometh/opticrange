@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from .audit import AuditEngine, AuditReport
 from .errors import ValidationError
-from .fiber import FiberSpan, Topology, TopologyChange, TopologyStore
+from .fiber import FiberSpan, SpanSplit, Topology, TopologyChange, TopologyStore
 from .impairment import BudgetPolicy, RegeneratorPool, RegeneratorSnapshot
 from .reservation import ReservationLedger, ReservationReceipt
 from .routing import Demand, LightpathPlan, LightpathPlanner, PlanPair
 from .spectrum import GridSpec, SpectrumSnapshot, SpectrumState
+
+if TYPE_CHECKING:
+    from .reservation import MigrationReceipt, SpanMigrationRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,9 @@ class NetworkService:
                 regenerators,
                 state_dir,
             )
+            # The ledger self-adopts the topology authority persisted by any
+            # committed span-split migration; mirror it into the change store.
+            self.topologies._topology = self.ledger.topology
 
     @property
     def topology(self) -> Topology:
@@ -136,6 +142,21 @@ class NetworkService:
 
     def change_budget(self, budget: BudgetPolicy) -> None:
         self.ledger.replace_budget(budget)
+
+    def split_span(self, split: SpanSplit) -> "MigrationReceipt":
+        """Split a maintained span and migrate every lightpath on its lineage."""
+
+        receipt = self.ledger.split_span(split)
+        # The migration owns the topology revision; mirror it into the store so
+        # service.topology and the change journal observe the same topology.
+        self.topologies._topology = self.ledger.topology
+        return receipt
+
+    def migrations(self) -> tuple["SpanMigrationRecord", ...]:
+        return self.ledger.migrations().migrations()
+
+    def trace_span(self, span_id: str) -> dict[str, object]:
+        return self.ledger.migrations().trace_span(span_id)
 
     def audit(self, change: TopologyChange | None = None) -> AuditReport:
         return AuditEngine(self.ledger).run(change)

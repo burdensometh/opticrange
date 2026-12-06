@@ -86,6 +86,11 @@ def command_inspect(args: argparse.Namespace) -> object:
         raise ValidationError("state directory has no state-v1.json")
     spectrum, regenerators, records, revision, sequence = loaded
     journal = inspect_journal(store.events())
+    from .reservation.migration import MigrationStore
+
+    migration_store = MigrationStore(args.state)
+    migrations = [item.to_dict() for item in migration_store.read_registry()]
+    prepared = migration_store.read_prepared()
     return {
         "format": "opticrange-state-inspection-v1",
         "ledger_revision": revision,
@@ -95,6 +100,8 @@ def command_inspect(args: argparse.Namespace) -> object:
         "records": [item.to_dict() for item in records],
         "transaction_stages": store.summarize_transactions(),
         "journal_report": journal.to_dict(),
+        "span_migrations": migrations,
+        "prepared_migration": prepared,
     }
 
 

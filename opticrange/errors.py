@@ -48,3 +48,11 @@ class RecoveryError(OpticRangeError):
 
 class RepairPreconditionFailed(OpticRangeError):
     code = "repair_precondition_failed"
+
+
+class SplitPreconditionFailed(OpticRangeError):
+    code = "split_precondition_failed"
+
+
+class MigrationError(OpticRangeError):
+    code = "migration_error"

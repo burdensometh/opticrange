@@ -9,6 +9,11 @@ The planner exposes four complete workflows:
 - reserve a link- or SRLG-disjoint primary/backup pair in one transaction;
 - audit existing lightpaths after topology, spectrum, loss-model or regenerator changes.
 
+It also performs an atomic **maintenance span split**: when a physical fiber in
+service is cut into two serial segments, both replacement spans keep the same
+`physical_lineage`, every committed lightpath and spectrum claim on the retired
+span is migrated to the two new spans, and the move is durable and recoverable.
+
 All decisions are deterministic. A plan records the exact topology, spectrum, impairment and inventory revisions used to create it. The reservation layer rejects a stale plan instead of silently committing it against changed resources. Spectrum claims have owners, generations and transaction phases, so replayed release messages cannot erase a newer incarnation of a service.
 
 ## Quick start
@@ -39,15 +44,49 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 
 `opticrange inspect STATE` prints reservations, resource owners, regenerators and journal boundaries. `opticrange audit` never mutates state unless `--apply-repair` is supplied together with the audit's exact precondition revision.
 
+## Maintenance span split and migration
+
+A maintenance event divides one occupied fiber span into two serial spans. The
+split is accepted only when all preconditions hold for *every* committed
+lightpath on the retired span:
+
+- **endpoint continuity** — the replacement spans chain `source -> maintenance
+  node -> target` with new, non-colliding span identities;
+- **band coverage** — each replacement span's `slot_bands` cover every band the
+  retired span offered, so each occupied/payload interval stays supported;
+- **loss recomputation** — every transparent-section proof is recomputed from
+  the pinned topology and budget policy, and the serial replacement must not
+  recompute to a higher raw loss than the original segment.
+
+If any precondition fails, nothing is mutated. On success the migration is all
+or nothing. Spectrum ownership (owner, generation, role, occupied and payload
+ranges) moves one-for-one onto both replacement spans, so a frequency slot is
+never lost or double occupied. Both new spans carry the original
+`physical_lineage`, therefore primary/backup isolation continues to be judged
+by lineage exactly as before the cut. Regeneration boundaries and per-section
+intervals are preserved; only the span sequence and its derived proofs change.
+
+The migration writes `migration_intent`, `migration_prepared` and
+`migration_committed` journal events around an atomic snapshot replacement, a
+durable prepared document, the current topology and an append-only migration
+registry (`span-migrations-v1.jsonl`). Reopening v1 state after an interruption
+resumes a prepared migration or closes an orphaned intent, in both cases
+converging to exactly one ownership state. The registry retains the retired
+span definition, both replacement spans and the old/new plan and claim mapping
+for every service, so `migration_trace` and `inspect` can still reconstruct the
+original segment and the migration result. Repeating the identical split
+request returns the existing receipt; splitting an already-retired span id is
+rejected.
+
 ## Packages
 
 | Package | Responsibility |
 | --- | --- |
-| `fiber` | directed topology, revisions, SRLGs, path enumeration and topology change sets |
+| `fiber` | directed topology, revisions, SRLGs, path enumeration, topology change sets and lineage-preserving span splits |
 | `spectrum` | grids, half-open intervals, claims, conflict explanations and free-range indexes |
 | `impairment` | loss/OSNR policy, transparent-section proofs and regenerator inventory |
 | `routing` | continuity search, regenerated search, disjoint pairs and deterministic explanations |
-| `reservation` | stale-plan validation, journaling, atomic resource commit, release and recovery |
+| `reservation` | stale-plan validation, journaling, atomic resource commit, release, recovery and durable span-split migration |
 | `audit` | impact indexing, occupancy reconciliation, budget recheck and guarded repair plans |
 
 ## Verification workloads

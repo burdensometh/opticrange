@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from ..codec import digest
 from ..errors import ReservationConflict, StalePlan, ValidationError
@@ -19,6 +19,10 @@ from ..routing import LightpathPlan, PlanPair
 from ..spectrum import Claim, ClaimPhase, SpectrumState
 from .model import ReservationRecord, ReservationReceipt, ReservationStatus
 from .store import ReservationStore
+
+if TYPE_CHECKING:
+    from ..fiber import SpanSplit
+    from .migration import MigrationReceipt, SpanMigrationManager
 
 
 Failpoint = Callable[[str, str], None]
@@ -327,6 +331,22 @@ class ReservationLedger:
             raise ValidationError("cannot replace topology with an older revision")
         self.topology = topology
 
+    def migrations(self) -> "SpanMigrationManager":
+        """Lazily create the span-split migration manager for this ledger."""
+
+        from .migration import SpanMigrationManager
+
+        manager = getattr(self, "_migration_manager", None)
+        if manager is None:
+            manager = SpanMigrationManager(self, failpoint=self._failpoint)
+            self._migration_manager = manager
+        return manager
+
+    def split_span(self, split: "SpanSplit") -> "MigrationReceipt":
+        """Durably migrate lightpaths and spectrum across a maintenance split."""
+
+        return self.migrations().split_span(split)
+
     def replace_budget(self, budget: BudgetPolicy) -> None:
         self.budget = budget
 
@@ -374,8 +394,37 @@ class ReservationLedger:
                 if record.service_id in ledger._active:
                     raise ReservationConflict(f"multiple active generations for {record.service_id}")
                 ledger._active[record.service_id] = record.generation
+
+        # The snapshot sequence can lag the append-only journal when a
+        # failpoint stopped a transaction before its next snapshot write.
+        # Re-anchor the counter on the highest durable journal sequence so
+        # recovery events never reuse or go below an existing sequence.
+        journal_events = store.events()
+        if journal_events:
+            ledger.sequence = max(ledger.sequence, max(int(e.get("sequence", 0)) for e in journal_events))
+
+        # Reopen against the topology authority persisted by any committed
+        # span-split migration, so stored plans referencing replacement spans
+        # remain interpretable even when the caller passes an older document.
+        from .migration import MigrationStore
+
+        persisted_topology = MigrationStore(state_dir).read_topology()
+        if persisted_topology is not None:
+            ledger.topology = persisted_topology
+
+        # An interrupted span-split migration must be resumed (or rolled back)
+        # before generic prepared-transaction recovery touches its claims.
+        migration_ids: set[str] = set()
+        for event in store.events():
+            if event.get("kind") == "span_split":
+                migration_ids.add(str(event.get("transaction_id", "")))
+        manager = ledger.migrations()
+        manager.recover()
+
         transaction_stages = store.summarize_transactions()
         for transaction_id, stages in transaction_stages.items():
+            if transaction_id in migration_ids:
+                continue
             if "committed" in stages or "released" in stages or "aborted" in stages:
                 continue
             ledger.spectrum.abort_transaction(transaction_id)
