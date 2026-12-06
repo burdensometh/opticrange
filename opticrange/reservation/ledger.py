@@ -11,9 +11,11 @@ from ..errors import ReservationConflict, StalePlan, ValidationError
 from ..fiber import Topology
 from ..impairment import (
     BudgetPolicy,
+    ModulationCatalog,
     RegeneratorClaim,
     RegeneratorPhase,
     RegeneratorPool,
+    default_catalog,
 )
 from ..routing import LightpathPlan, PlanPair
 from ..spectrum import Claim, ClaimPhase, SpectrumState
@@ -60,11 +62,13 @@ class ReservationLedger:
         *,
         state_dir: str | Path | None = None,
         failpoint: Failpoint | None = None,
+        modulations: ModulationCatalog | None = None,
     ) -> None:
         self.topology = topology
         self.budget = budget
         self.spectrum = spectrum
         self.regenerators = regenerators
+        self.modulations = modulations if modulations is not None else default_catalog()
         self.revision = 1
         self.sequence = 0
         self._records: dict[tuple[str, int], ReservationRecord] = {}
@@ -121,6 +125,10 @@ class ReservationLedger:
             stale.append("regenerators")
         if plan.budget_policy_identity != self.budget.identity:
             stale.append("budget_policy")
+        if plan.modulation_catalog_identity and (
+            plan.modulation_catalog_identity != self.modulations.identity
+        ):
+            stale.append("modulation_catalog")
         if stale:
             raise StalePlan("plan is stale for " + ", ".join(stale))
         self.topology.verify_path(plan.span_ids, plan.demand.source, plan.demand.target)
@@ -343,7 +351,9 @@ class ReservationLedger:
         state_dir: str | Path,
         *,
         failpoint: Failpoint | None = None,
+        modulations: ModulationCatalog | None = None,
     ) -> "ReservationLedger":
+        modulations = modulations if modulations is not None else default_catalog()
         store = ReservationStore(state_dir)
         loaded = store.load()
         if loaded is None:
@@ -354,6 +364,7 @@ class ReservationLedger:
                 regenerators,
                 state_dir=state_dir,
                 failpoint=failpoint,
+                modulations=modulations,
             )
             ledger._persist()
             return ledger
@@ -365,6 +376,7 @@ class ReservationLedger:
             RegeneratorPool.from_snapshot(regenerator_snapshot),
             state_dir=state_dir,
             failpoint=failpoint,
+            modulations=modulations,
         )
         ledger.revision = revision
         ledger.sequence = sequence

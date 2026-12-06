@@ -9,7 +9,13 @@ from typing import Mapping
 from .audit import AuditEngine, AuditReport
 from .errors import ValidationError
 from .fiber import FiberSpan, Topology, TopologyChange, TopologyStore
-from .impairment import BudgetPolicy, RegeneratorPool, RegeneratorSnapshot
+from .impairment import (
+    BudgetPolicy,
+    ModulationCatalog,
+    RegeneratorPool,
+    RegeneratorSnapshot,
+    default_catalog,
+)
 from .reservation import ReservationLedger, ReservationReceipt
 from .routing import Demand, LightpathPlan, LightpathPlanner, PlanPair
 from .spectrum import GridSpec, SpectrumSnapshot, SpectrumState
@@ -21,6 +27,7 @@ class NetworkDefinition:
     grid: GridSpec
     regenerators: RegeneratorSnapshot
     budget: BudgetPolicy
+    modulations: ModulationCatalog
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -29,6 +36,7 @@ class NetworkDefinition:
             "grid": self.grid.to_dict(),
             "regenerators": self.regenerators.to_dict(),
             "budget": self.budget.to_dict(),
+            "modulations": self.modulations.to_dict(),
         }
 
 
@@ -40,6 +48,7 @@ def load_network(raw: Mapping[str, object]) -> NetworkDefinition:
     grid_raw = network.get("grid", {})
     regenerators_raw = network.get("regenerators", {"capacities": {}, "claims": [], "revision": 1})
     budget_raw = network.get("budget", {})
+    modulations_raw = network.get("modulations")
     if not isinstance(topology_raw, Mapping):
         raise ValidationError("network topology must be an object")
     if not isinstance(grid_raw, Mapping):
@@ -55,11 +64,18 @@ def load_network(raw: Mapping[str, object]) -> NetworkDefinition:
             "claims": regenerators_raw.get("claims", []),
             "revision": regenerators_raw.get("revision", 1),
         }
+    if isinstance(modulations_raw, Mapping):
+        modulations = ModulationCatalog.from_dict(modulations_raw)
+    else:
+        # Documents predating modulation planning implicitly use the built-in
+        # catalog; its qpsk entry matches the legacy global budget limits.
+        modulations = default_catalog()
     return NetworkDefinition(
         topology=Topology.from_dict(topology_raw),
         grid=GridSpec.from_dict(grid_raw),
         regenerators=RegeneratorSnapshot.from_dict(regenerators_raw),
         budget=BudgetPolicy.from_dict(budget_raw),
+        modulations=modulations,
     )
 
 
@@ -80,6 +96,7 @@ class NetworkService:
                 definition.budget,
                 spectrum,
                 regenerators,
+                modulations=definition.modulations,
             )
         else:
             self.ledger = ReservationLedger.open(
@@ -88,6 +105,7 @@ class NetworkService:
                 spectrum,
                 regenerators,
                 state_dir,
+                modulations=definition.modulations,
             )
 
     @property
@@ -98,12 +116,17 @@ class NetworkService:
     def budget(self) -> BudgetPolicy:
         return self.ledger.budget
 
+    @property
+    def modulations(self) -> ModulationCatalog:
+        return self.definition.modulations
+
     def planner(self) -> LightpathPlanner:
         return LightpathPlanner(
             self.topology,
             self.ledger.spectrum.snapshot(),
             self.ledger.regenerators.snapshot(),
             self.budget,
+            self.definition.modulations,
         )
 
     def plan(self, demand: Demand) -> LightpathPlan | PlanPair:
@@ -146,6 +169,7 @@ class NetworkService:
             "spectrum": self.ledger.spectrum.snapshot().to_dict(),
             "regenerators": self.ledger.regenerators.snapshot().to_dict(),
             "budget": self.budget.to_dict(),
+            "modulations": self.definition.modulations.to_dict(),
             "ledger_revision": self.ledger.revision,
             "records": [item.to_dict() for item in self.ledger.records],
         }

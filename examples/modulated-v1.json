@@ -1,0 +1,72 @@
+{
+  "format": "opticrange-scenario-v1",
+  "network": {
+    "topology": {
+      "name": "modulated-demo",
+      "revision": 1,
+      "nodes": [
+        {"id": "A"},
+        {"id": "B", "regeneration_capable": true},
+        {"id": "C", "regeneration_capable": true},
+        {"id": "D"}
+      ],
+      "spans": [
+        {"id": "AB", "source": "A", "target": "B", "length_km": 55, "srlgs": ["west"], "slot_bands": [[0, 96]]},
+        {"id": "BC", "source": "B", "target": "C", "length_km": 55, "srlgs": ["middle"], "slot_bands": [[0, 96]]},
+        {"id": "CD", "source": "C", "target": "D", "length_km": 55, "srlgs": ["east"], "slot_bands": [[0, 96]]},
+        {"id": "AD", "source": "A", "target": "D", "length_km": 145, "srlgs": ["direct"], "slot_bands": [[0, 96]]}
+      ]
+    },
+    "grid": {"slots": 96, "reserved": [[40, 44]]},
+    "regenerators": {
+      "capacities": {"B": {"default": 2}, "C": {"default": 2}},
+      "claims": [],
+      "revision": 1
+    },
+    "budget": {
+      "version": "mod-demo-v1",
+      "max_section_loss_db": 28,
+      "max_section_length_km": 150,
+      "launch_osnr_db": 32,
+      "min_osnr_db": 12
+    },
+    "modulations": {
+      "format": "opticrange-modulation-catalog-v1",
+      "version": "demo-catalog-v1",
+      "default_format_id": "qpsk",
+      "formats": [
+        {
+          "id": "qpsk", "label": "QPSK", "bits_per_symbol": 2.0,
+          "slots_per_gbps": 0.25, "spectral_efficiency_gbps_per_slot": 4.0,
+          "max_section_length_km": 140.0, "max_section_loss_db": 28.0, "min_osnr_db": 14.0
+        },
+        {
+          "id": "8qam", "label": "8QAM", "bits_per_symbol": 3.0,
+          "slots_per_gbps": 0.166667, "spectral_efficiency_gbps_per_slot": 6.0,
+          "max_section_length_km": 90.0, "max_section_loss_db": 24.0, "min_osnr_db": 17.0
+        },
+        {
+          "id": "16qam", "label": "16QAM", "bits_per_symbol": 4.0,
+          "slots_per_gbps": 0.125, "spectral_efficiency_gbps_per_slot": 8.0,
+          "max_section_length_km": 60.0, "max_section_loss_db": 20.0, "min_osnr_db": 20.0
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "op": "reserve",
+      "demand": {
+        "id": "mod-120",
+        "source": "A",
+        "target": "D",
+        "payload_slots": 0,
+        "bandwidth_gbps": 120.0,
+        "guard_slots": 1,
+        "allow_regeneration": true
+      }
+    },
+    {"op": "inspect"},
+    {"op": "audit"}
+  ]
+}

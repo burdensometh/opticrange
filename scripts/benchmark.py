@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from opticrange.fiber import FiberSpan, Node, Topology
-from opticrange.impairment import BudgetPolicy, RegeneratorPool
+from opticrange.impairment import BudgetPolicy, RegeneratorPool, default_catalog
 from opticrange.routing import Demand, LightpathPlanner, exhaustive_continuous_plan
 from opticrange.spectrum import Claim, ClaimPhase, GridSpec, SlotRange, SpectrumState
 
@@ -68,13 +68,18 @@ def main() -> int:
     topology, spectrum = build(args.nodes, args.slots, args.seed)
     budget = BudgetPolicy(max_section_length_km=args.nodes * 3, max_section_loss_db=args.nodes)
     regenerators = RegeneratorPool({}).snapshot()
+    catalog = default_catalog()
     demand = Demand("benchmark", "N0", f"N{args.nodes - 1}", 4, candidate_limit=64, max_hops=args.nodes)
     started = time.perf_counter()
-    plan = LightpathPlanner(topology, spectrum.snapshot(), regenerators, budget).plan_continuous(demand)
+    plan = LightpathPlanner(
+        topology, spectrum.snapshot(), regenerators, budget, catalog
+    ).plan_continuous(demand)
     elapsed = time.perf_counter() - started
     reference_ok = None
     if args.nodes <= 14:
-        reference = exhaustive_continuous_plan(topology, spectrum.snapshot(), regenerators, budget, demand)
+        reference = exhaustive_continuous_plan(
+            topology, spectrum.snapshot(), regenerators, budget, demand, catalog
+        )
         reference_ok = reference.span_ids == plan.span_ids and reference.occupied == plan.sections[0].occupied
         if not reference_ok:
             raise SystemExit("optimized planner disagrees with independent reference")

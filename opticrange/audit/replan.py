@@ -90,7 +90,13 @@ def _difference(old: LightpathPlan, new: LightpathPlan) -> PlanDifference:
 def propose_replan(ledger: ReservationLedger, record: ReservationRecord) -> ReplanProposal:
     spectrum = ledger.spectrum.snapshot()
     regenerators = ledger.regenerators.snapshot()
-    planner = LightpathPlanner(ledger.topology, spectrum, regenerators, ledger.budget)
+    planner = LightpathPlanner(
+        ledger.topology,
+        spectrum,
+        regenerators,
+        ledger.budget,
+        getattr(ledger, "modulations", None),
+    )
     try:
         if record.protection is None:
             replacement: LightpathPlan | PlanPair = planner.plan(record.working.demand)

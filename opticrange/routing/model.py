@@ -25,25 +25,52 @@ class Demand:
     max_hops: int = 12
     candidate_limit: int = 32
     metadata: tuple[tuple[str, str], ...] = ()
+    bandwidth_gbps: float = 0.0
+    modulation_formats: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.id or not self.source or not self.target:
             raise ValidationError("demand id and endpoints cannot be empty")
         if self.source == self.target:
             raise ValidationError("demand endpoints must be distinct")
-        if self.payload_slots < 1 or self.guard_slots < 0 or self.alignment < 1:
+        if self.payload_slots < 0 or self.guard_slots < 0 or self.alignment < 1:
             raise ValidationError("invalid payload, guard or alignment")
+        if self.bandwidth_gbps < 0:
+            raise ValidationError("bandwidth cannot be negative")
+        if self.bandwidth_gbps > 0 and self.payload_slots > 0:
+            raise ValidationError(
+                "demand sets either bandwidth_gbps (format-selected slot width) or payload_slots"
+            )
+        if self.bandwidth_gbps == 0 and self.payload_slots < 1:
+            raise ValidationError("demand requires positive payload_slots or bandwidth_gbps")
         if self.protection not in {"none", "link", "srlg"}:
             raise ValidationError("protection must be none, link or srlg")
         if self.max_hops < 1 or self.candidate_limit < 1:
             raise ValidationError("path limits must be positive")
+        if self.modulation_formats and tuple(sorted(self.modulation_formats)) != tuple(
+            dict.fromkeys(self.modulation_formats)
+        ):
+            raise ValidationError("demand modulation formats must be unique and catalog ordered")
         keys = [key for key, _ in self.metadata]
         if keys != sorted(set(keys)):
             raise ValidationError("demand metadata keys must be sorted and unique")
 
     @property
+    def is_bandwidth_driven(self) -> bool:
+        """True when the planner picks the slot width from a modulation format."""
+
+        return self.bandwidth_gbps > 0
+
+    @property
     def occupied_slots(self) -> int:
+        """Legacy fixed-width occupancy; bandwidth demands compute it per format."""
+
+        if self.payload_slots < 1:
+            raise ValidationError("bandwidth-driven demand has no fixed occupied slot width")
         return self.payload_slots + 2 * self.guard_slots
+
+    def occupied_slots_for(self, payload_slots: int) -> int:
+        return payload_slots + 2 * self.guard_slots
 
     @property
     def identity(self) -> str:
@@ -63,6 +90,8 @@ class Demand:
             "max_hops": self.max_hops,
             "candidate_limit": self.candidate_limit,
             "metadata": dict(self.metadata),
+            "bandwidth_gbps": self.bandwidth_gbps,
+            "modulation_formats": list(self.modulation_formats),
         }
 
     @classmethod
@@ -70,6 +99,9 @@ class Demand:
         metadata = raw.get("metadata", {})
         if not isinstance(metadata, Mapping):
             raise ValidationError("demand metadata must be an object")
+        formats_raw = raw.get("modulation_formats", ())
+        if not isinstance(formats_raw, (list, tuple)):
+            raise ValidationError("demand modulation_formats must be an array")
         return cls(
             id=str(raw.get("id", "")),
             source=str(raw.get("source", "")),
@@ -83,6 +115,8 @@ class Demand:
             max_hops=int(raw.get("max_hops", 12)),
             candidate_limit=int(raw.get("candidate_limit", 32)),
             metadata=tuple(sorted((str(key), str(value)) for key, value in metadata.items())),
+            bandwidth_gbps=float(raw.get("bandwidth_gbps", 0.0)),
+            modulation_formats=tuple(str(item) for item in formats_raw),
         )
 
 
@@ -96,6 +130,7 @@ class PlanSection:
     payload: SlotRange
     proof: SectionProof
     regeneration_at_end: bool = False
+    modulation_format_id: str = ""
 
     def __post_init__(self) -> None:
         if self.index < 0 or not self.span_ids:
@@ -104,6 +139,14 @@ class PlanSection:
             raise ValidationError("section occupied range must contain payload")
         if tuple(self.proof.span_ids) != self.span_ids:
             raise ValidationError("section budget proof does not match span sequence")
+
+    @property
+    def format_id(self) -> str:
+        return self.modulation_format_id or self.proof.format_id
+
+    @property
+    def payload_slots(self) -> int:
+        return self.payload.width
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -115,10 +158,12 @@ class PlanSection:
             "payload": self.payload.to_list(),
             "proof": self.proof.to_dict(),
             "regeneration_at_end": self.regeneration_at_end,
+            "modulation_format_id": self.format_id,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "PlanSection":
+        proof = SectionProof.from_dict(raw["proof"])
         return cls(
             index=int(raw["index"]),
             source=str(raw["source"]),
@@ -126,8 +171,9 @@ class PlanSection:
             span_ids=tuple(str(item) for item in raw["span_ids"]),
             occupied=SlotRange.parse(raw["occupied"]),
             payload=SlotRange.parse(raw["payload"]),
-            proof=SectionProof.from_dict(raw["proof"]),
+            proof=proof,
             regeneration_at_end=bool(raw.get("regeneration_at_end", False)),
+            modulation_format_id=str(raw.get("modulation_format_id", proof.format_id)),
         )
 
 
@@ -189,6 +235,8 @@ class LightpathPlan:
     budget_policy_identity: str
     stats: SearchStats
     explanation: tuple[str, ...]
+    modulation_catalog_identity: str = ""
+    modulation_catalog_version: str = ""
 
     def __post_init__(self) -> None:
         if self.role not in {"working", "protection"}:
@@ -208,12 +256,22 @@ class LightpathPlan:
         return self.proof.regeneration_nodes
 
     @property
+    def modulation_formats(self) -> tuple[str, ...]:
+        return tuple(section.format_id for section in self.sections)
+
+    @property
     def identity(self) -> str:
         return digest(self.to_dict(include_identity=False))
 
     @property
     def occupied_width(self) -> int:
         return self.demand.occupied_slots
+
+    @property
+    def total_occupied_slots(self) -> int:
+        """Sum of occupied (payload plus guards) slot counts across sections."""
+
+        return sum(section.occupied.width for section in self.sections)
 
     def all_claims(self) -> tuple[tuple[str, SlotRange, SlotRange], ...]:
         result: list[tuple[str, SlotRange, SlotRange]] = []
@@ -236,6 +294,8 @@ class LightpathPlan:
             "regenerator_revision": self.regenerator_revision,
             "regenerator_identity": self.regenerator_identity,
             "budget_policy_identity": self.budget_policy_identity,
+            "modulation_catalog_identity": self.modulation_catalog_identity,
+            "modulation_catalog_version": self.modulation_catalog_version,
             "stats": self.stats.to_dict(),
             "explanation": list(self.explanation),
         }
@@ -261,6 +321,8 @@ class LightpathPlan:
             budget_policy_identity=str(raw["budget_policy_identity"]),
             stats=SearchStats.from_dict(raw.get("stats", {})),
             explanation=tuple(str(item) for item in raw.get("explanation", [])),
+            modulation_catalog_identity=str(raw.get("modulation_catalog_identity", "")),
+            modulation_catalog_version=str(raw.get("modulation_catalog_version", "")),
         )
 
 

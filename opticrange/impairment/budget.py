@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Mapping, Sequence, TYPE_CHECKING
 
 from ..codec import digest
 from ..errors import BudgetExceeded, TopologyError, ValidationError
 from ..fiber import FiberSpan, Topology
+from .modulation import DEFAULT_FORMAT_ID, ModulationFormat
+
+if TYPE_CHECKING:
+    from .modulation import ModulationCatalog
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +104,6 @@ class SpanBudget:
             estimated_osnr_db=float(raw["estimated_osnr_db"]),
         )
 
-
 @dataclass(frozen=True, slots=True)
 class SectionProof:
     source: str
@@ -113,6 +116,28 @@ class SectionProof:
     reasons: tuple[str, ...]
     span_budgets: tuple[SpanBudget, ...]
     policy_version: str
+    format_id: str = DEFAULT_FORMAT_ID
+    max_section_length_km: float = 0.0
+    max_section_loss_db: float = 0.0
+    min_osnr_db: float = 0.0
+    payload_slots: int = 0
+    bandwidth_gbps: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.payload_slots < 0 or self.bandwidth_gbps < 0:
+            raise ValidationError("section proof widths cannot be negative")
+
+    def applied_limits(self) -> dict[str, object]:
+        """The exact per-format budget applied to this transparent section."""
+
+        return {
+            "format_id": self.format_id,
+            "max_section_length_km": self.max_section_length_km,
+            "max_section_loss_db": self.max_section_loss_db,
+            "min_osnr_db": self.min_osnr_db,
+            "payload_slots": self.payload_slots,
+            "bandwidth_gbps": self.bandwidth_gbps,
+        }
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -126,6 +151,12 @@ class SectionProof:
             "reasons": list(self.reasons),
             "span_budgets": [item.to_dict() for item in self.span_budgets],
             "policy_version": self.policy_version,
+            "format_id": self.format_id,
+            "max_section_length_km": self.max_section_length_km,
+            "max_section_loss_db": self.max_section_loss_db,
+            "min_osnr_db": self.min_osnr_db,
+            "payload_slots": self.payload_slots,
+            "bandwidth_gbps": self.bandwidth_gbps,
         }
 
     @classmethod
@@ -141,6 +172,12 @@ class SectionProof:
             reasons=tuple(str(item) for item in raw.get("reasons", [])),
             span_budgets=tuple(SpanBudget.from_dict(item) for item in raw.get("span_budgets", [])),
             policy_version=str(raw["policy_version"]),
+            format_id=str(raw.get("format_id", DEFAULT_FORMAT_ID)),
+            max_section_length_km=float(raw.get("max_section_length_km", 0.0)),
+            max_section_loss_db=float(raw.get("max_section_loss_db", 0.0)),
+            min_osnr_db=float(raw.get("min_osnr_db", 0.0)),
+            payload_slots=int(raw.get("payload_slots", 0)),
+            bandwidth_gbps=float(raw.get("bandwidth_gbps", 0.0)),
         )
 
 
@@ -160,6 +197,10 @@ class PathProof:
         return min((item.estimated_osnr_db for item in self.sections), default=math.inf)
 
     @property
+    def format_ids(self) -> tuple[str, ...]:
+        return tuple(item.format_id for item in self.sections)
+
+    @property
     def identity(self) -> str:
         return digest(self.to_dict())
 
@@ -171,6 +212,7 @@ class PathProof:
             "policy_version": self.policy_version,
             "total_length_km": self.total_length_km,
             "worst_osnr_db": self.worst_osnr_db,
+            "format_ids": list(self.format_ids),
         }
 
     @classmethod
@@ -190,7 +232,14 @@ def _span_contribution(span: FiberSpan, policy: BudgetPolicy) -> tuple[float, fl
     return fiber_loss, net_loss, noise
 
 
-def evaluate_section(spans: Sequence[FiberSpan], policy: BudgetPolicy) -> SectionProof:
+def evaluate_section(
+    spans: Sequence[FiberSpan],
+    policy: BudgetPolicy,
+    modulation: ModulationFormat | None = None,
+    *,
+    payload_slots: int = 0,
+    bandwidth_gbps: float = 0.0,
+) -> SectionProof:
     if not spans:
         raise ValidationError("transparent section requires at least one span")
     for left, right in zip(spans, spans[1:]):
@@ -210,22 +259,36 @@ def evaluate_section(spans: Sequence[FiberSpan], policy: BudgetPolicy) -> Sectio
         budgets.append(
             SpanBudget(
                 span.id,
-                round(span.length_km, digits),
-                round(fiber_loss, digits),
-                round(span.connector_loss_db, digits),
-                round(span.amplifier_gain_db, digits),
-                round(span.amplifier_noise_db, digits),
-                round(loss, digits),
-                round(osnr, digits),
+                float(round(span.length_km, digits)),
+                float(round(fiber_loss, digits)),
+                float(round(span.connector_loss_db, digits)),
+                float(round(span.amplifier_gain_db, digits)),
+                float(round(span.amplifier_noise_db, digits)),
+                float(round(loss, digits)),
+                float(round(osnr, digits)),
             )
         )
     estimated_osnr = policy.launch_osnr_db - max(loss, 0.0) * 0.18 - noise
+    # The global policy is the network-wide physical safety cap; a modulation
+    # format may carry tighter limits but never looser ones.  Without an
+    # explicit format the legacy policy limits apply and the section is
+    # recorded against the catalog default format id.
+    if modulation is None:
+        format_id = DEFAULT_FORMAT_ID
+        max_length = policy.max_section_length_km
+        max_loss = policy.max_section_loss_db
+        min_osnr = policy.min_osnr_db
+    else:
+        format_id = modulation.id
+        max_length = min(policy.max_section_length_km, modulation.max_section_length_km)
+        max_loss = min(policy.max_section_loss_db, modulation.max_section_loss_db)
+        min_osnr = max(policy.min_osnr_db, modulation.min_osnr_db)
     reasons: list[str] = []
-    if length > policy.max_section_length_km + 1e-9:
+    if length > max_length + 1e-9:
         reasons.append("section_length_exceeded")
-    if loss > policy.max_section_loss_db + 1e-9:
+    if loss > max_loss + 1e-9:
         reasons.append("section_loss_exceeded")
-    if estimated_osnr + 1e-9 < policy.min_osnr_db:
+    if estimated_osnr + 1e-9 < min_osnr:
         reasons.append("minimum_osnr_violated")
     return SectionProof(
         source=spans[0].source,
@@ -238,6 +301,12 @@ def evaluate_section(spans: Sequence[FiberSpan], policy: BudgetPolicy) -> Sectio
         reasons=tuple(reasons),
         span_budgets=tuple(budgets),
         policy_version=policy.version,
+        format_id=format_id,
+        max_section_length_km=round(max_length, digits),
+        max_section_loss_db=round(max_loss, digits),
+        min_osnr_db=round(min_osnr, digits),
+        payload_slots=payload_slots,
+        bandwidth_gbps=round(bandwidth_gbps, digits),
     )
 
 
@@ -246,6 +315,7 @@ def evaluate_path(
     span_ids: Iterable[str],
     policy: BudgetPolicy,
     regeneration_nodes: Iterable[str] = (),
+    section_modulations: Iterable[ModulationFormat | None] | None = None,
 ) -> PathProof:
     identifiers = tuple(span_ids)
     spans = topology.verify_path(
@@ -257,18 +327,172 @@ def evaluate_path(
         return PathProof((), (), True, policy.version)
     regenerators = tuple(regeneration_nodes)
     node_positions = {node: index for index, node in enumerate(topology.span_path_nodes(identifiers))}
+    modulation_list = tuple(section_modulations) if section_modulations is not None else ()
     previous = 0
     sections: list[SectionProof] = []
-    for node in regenerators:
+    for section_index, node in enumerate(regenerators):
         if node not in node_positions:
             raise ValidationError(f"regenerator node {node} is not on the path")
         position = node_positions[node]
         if position <= previous or position >= len(spans):
             raise ValidationError("regenerator nodes must be internal and path ordered")
-        sections.append(evaluate_section(spans[previous:position], policy))
+        modulation = modulation_list[section_index] if section_index < len(modulation_list) else None
+        sections.append(evaluate_section(spans[previous:position], policy, modulation))
         previous = position
-    sections.append(evaluate_section(spans[previous:], policy))
+    modulation = (
+        modulation_list[len(regenerators)] if len(regenerators) < len(modulation_list) else None
+    )
+    sections.append(evaluate_section(spans[previous:], policy, modulation))
     return PathProof(tuple(sections), regenerators, all(item.feasible for item in sections), policy.version)
+
+
+@dataclass(frozen=True, slots=True)
+class SectionChoice:
+    """One transparent section of a joint path/format/slot solution."""
+
+    source: str
+    target: str
+    span_ids: tuple[str, ...]
+    modulation: ModulationFormat
+    proof: SectionProof
+    payload_slots: int
+    bandwidth_gbps: float
+
+    @property
+    def regenerator_at_end(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class SplitSolution:
+    """Minimum-regeneration feasible section split with per-section formats."""
+
+    sections: tuple[SectionChoice, ...]
+    regeneration_nodes: tuple[str, ...]
+    proof: PathProof
+
+    @property
+    def regeneration_count(self) -> int:
+        return len(self.regeneration_nodes)
+
+    @property
+    def total_payload_slots(self) -> int:
+        return sum(item.payload_slots for item in self.sections)
+
+
+def split_feasible_sections_modulated(
+    topology: Topology,
+    span_ids: Iterable[str],
+    policy: BudgetPolicy,
+    capable_nodes: Iterable[str],
+    modulations: Sequence[ModulationFormat],
+    *,
+    bandwidth_gbps: float = 0.0,
+    fixed_payload_slots: int = 0,
+) -> SplitSolution | None:
+    """DP over path positions and modulation formats.
+
+    Each transparent section picks one catalog format whose per-format limits
+    satisfy the section budget.  Regeneration boundaries are the only place a
+    format may change; the service bandwidth (and therefore the carried Gbit/s)
+    stays constant across the whole lightpath.
+
+    A DP state is ranked by ``(regenerator count, total payload slots,
+    regeneration node tuple)`` so the minimum-regeneration split wins first and
+    ties inside one path prefer the format ladder occupying fewer slots, with
+    catalog order (most robust format first) as the final stable tie breaker.
+    """
+
+    identifiers = tuple(span_ids)
+    if not identifiers:
+        empty_proof = PathProof((), (), True, policy.version)
+        return SplitSolution((), (), empty_proof)
+    spans = tuple(topology.spans[item] for item in identifiers)
+    nodes = topology.span_path_nodes(identifiers)
+    capable = frozenset(capable_nodes)
+    size = len(nodes)
+
+    def _payload_for(modulation: ModulationFormat) -> int:
+        return fixed_payload_slots if fixed_payload_slots else modulation.payload_slots_for(bandwidth_gbps)
+
+    # best[end] = (regen count, total payload slots, regen tuple, section choices)
+    best: list[
+        tuple[int, int, tuple[str, ...], tuple[SectionChoice, ...]] | None
+    ] = [None] * size
+    best[0] = (0, 0, (), ())
+    # Cache proofs per (start, end, format) because several DP states revisit
+    # the same section/format pair.
+    proof_cache: dict[tuple[int, int, str], SectionProof] = {}
+    for start in range(size - 1):
+        state = best[start]
+        if state is None:
+            continue
+        for end in range(start + 1, size):
+            if end < size - 1 and nodes[end] not in capable:
+                continue
+            # Pick the best feasible format for *this* section: fewest payload
+            # slots first, then catalog order (stable, robustness-decreasing).
+            best_choice: SectionChoice | None = None
+            best_format_index = -1
+            for format_index, modulation in enumerate(modulations):
+                cache_key = (start, end, modulation.id)
+                proof = proof_cache.get(cache_key)
+                if proof is None:
+                    payload_slots = _payload_for(modulation)
+                    proof = evaluate_section(
+                        spans[start:end],
+                        policy,
+                        modulation,
+                        payload_slots=payload_slots,
+                        bandwidth_gbps=bandwidth_gbps,
+                    )
+                    proof_cache[cache_key] = proof
+                if not proof.feasible:
+                    continue
+                payload_slots = proof.payload_slots or _payload_for(modulation)
+                candidate_choice = SectionChoice(
+                    source=nodes[start],
+                    target=nodes[end],
+                    span_ids=tuple(item.id for item in spans[start:end]),
+                    modulation=modulation,
+                    proof=proof,
+                    payload_slots=payload_slots,
+                    bandwidth_gbps=bandwidth_gbps,
+                )
+                if best_choice is None or (
+                    candidate_choice.payload_slots,
+                    format_index,
+                ) < (best_choice.payload_slots, best_format_index):
+                    best_choice = candidate_choice
+                    best_format_index = format_index
+            if best_choice is None:
+                continue
+            extra = 0 if end == size - 1 else 1
+            regens = state[2] + (() if extra == 0 else (nodes[end],))
+            candidate = (
+                state[0] + extra,
+                state[1] + best_choice.payload_slots,
+                regens,
+                state[3] + (best_choice,),
+            )
+            existing = best[end]
+            if existing is None or (candidate[0], candidate[1], candidate[2]) < (
+                existing[0],
+                existing[1],
+                existing[2],
+            ):
+                best[end] = candidate
+    result = best[-1]
+    if result is None:
+        return None
+    sections = result[3]
+    proof = PathProof(
+        tuple(item.proof for item in sections),
+        result[2],
+        True,
+        policy.version,
+    )
+    return SplitSolution(sections, result[2], proof)
 
 
 def split_feasible_sections(
@@ -316,3 +540,63 @@ def require_transparent(topology: Topology, span_ids: Iterable[str], policy: Bud
         reasons = sorted({reason for section in proof.sections for reason in section.reasons})
         raise BudgetExceeded("transparent path violates " + ", ".join(reasons))
     return proof
+
+
+def reevaluate_plan_sections(
+    topology: Topology,
+    plan_sections: Iterable["SectionProof | object"],
+    policy: BudgetPolicy,
+    catalog: "ModulationCatalog | None" = None,
+) -> PathProof:
+    """Recompute a committed plan against the pinned topology and per-section formats.
+
+    Each stored section carries the exact modulation format (and therefore the
+    distance, loss and minimum-OSNR limits) under which it was admitted.  The
+    physical loss/OSNR figures are always recomputed from the pinned topology;
+    the saved limits only decide feasibility, exactly as the original plan did.
+    """
+
+    from .modulation import ModulationCatalog, default_catalog  # local import avoids a cycle at module load
+
+    catalog = catalog or default_catalog()
+    proofs: list[SectionProof] = []
+    regen_nodes: list[str] = []
+    sections_tuple = tuple(plan_sections)
+    for index, section in enumerate(sections_tuple):
+        spans = tuple(topology.spans[item] for item in section.span_ids)
+        try:
+            modulation = catalog.get(section.format_id)
+        except ValidationError:
+            # A format missing from the current catalog (or a legacy section
+            # whose limits were never persisted): reconstruct it from the
+            # recorded limits, falling back to the global policy when a stored
+            # value is zero/absent so legacy plans keep their original semantics.
+            modulation = ModulationFormat(
+                id=section.format_id,
+                label=section.format_id,
+                bits_per_symbol=1.0,
+                slots_per_gbps=1.0,
+                max_section_length_km=(
+                    section.max_section_length_km or policy.max_section_length_km
+                ),
+                max_section_loss_db=(
+                    section.max_section_loss_db or policy.max_section_loss_db
+                ),
+                min_osnr_db=section.min_osnr_db or policy.min_osnr_db,
+            )
+        proof = evaluate_section(
+            spans,
+            policy,
+            modulation,
+            payload_slots=section.payload_slots,
+            bandwidth_gbps=section.bandwidth_gbps,
+        )
+        proofs.append(proof)
+        if index < len(sections_tuple) - 1:
+            regen_nodes.append(section.target)
+    return PathProof(
+        tuple(proofs),
+        tuple(regen_nodes),
+        all(item.feasible for item in proofs),
+        policy.version,
+    )

@@ -7,7 +7,13 @@ from typing import Iterable
 
 from ..errors import NoRouteError, SpectrumUnavailable
 from ..fiber import Topology
-from ..impairment import BudgetPolicy, RegeneratorSnapshot, evaluate_path
+from ..impairment import (
+    BudgetPolicy,
+    ModulationCatalog,
+    RegeneratorSnapshot,
+    default_catalog,
+    evaluate_section,
+)
 from ..spectrum import SlotRange, SpectrumSnapshot
 from .model import Demand
 
@@ -18,6 +24,7 @@ class ReferenceChoice:
     occupied: SlotRange
     checked_paths: int
     checked_windows: int
+    modulation_format_id: str = "qpsk"
 
 
 def _all_simple_paths(
@@ -66,8 +73,18 @@ def exhaustive_continuous_plan(
     regenerators: RegeneratorSnapshot,
     budget: BudgetPolicy,
     demand: Demand,
+    modulations: ModulationCatalog | None = None,
 ) -> ReferenceChoice:
+    """Independent brute-force continuous search, modulation-aware.
+
+    For bandwidth-driven demands every allowed format is evaluated on each
+    path (fewest slots first, then catalog order); fixed-width demands keep
+    their single payload width and only the feasibility format changes.
+    """
+
     del regenerators
+    if modulations is None:
+        modulations = default_catalog()
     paths = _all_simple_paths(topology, demand.source, demand.target, demand.max_hops)
     if not paths:
         raise NoRouteError("reference found no path")
@@ -79,18 +96,35 @@ def exhaustive_continuous_plan(
             items,
         ),
     )
+    formats = modulations.selectable(demand.modulation_formats or None)
     checked = 0
     windows = 0
     for path in ordered:
         checked += 1
-        proof = evaluate_path(topology, path, budget)
-        if not proof.feasible:
-            continue
-        for start in range(0, spectrum.grid.slots - demand.occupied_slots + 1):
-            if start % demand.alignment:
+        if demand.is_bandwidth_driven:
+            # Fewest payload slots first, then catalog order, mirroring the DP.
+            ranked = sorted(
+                formats,
+                key=lambda f: (f.payload_slots_for(demand.bandwidth_gbps), formats.index(f)),
+            )
+        else:
+            ranked = formats
+        for modulation in ranked:
+            if demand.is_bandwidth_driven:
+                payload = modulation.payload_slots_for(demand.bandwidth_gbps)
+            else:
+                payload = demand.payload_slots
+            proof = evaluate_section(
+                tuple(topology.spans[item] for item in path), budget, modulation
+            )
+            if not proof.feasible:
                 continue
-            windows += 1
-            candidate = SlotRange(start, start + demand.occupied_slots)
-            if _window_free(topology, spectrum, path, candidate):
-                return ReferenceChoice(path, candidate, checked, windows)
+            occupied_width = payload + 2 * demand.guard_slots
+            for start in range(0, spectrum.grid.slots - occupied_width + 1):
+                if start % demand.alignment:
+                    continue
+                windows += 1
+                candidate = SlotRange(start, start + occupied_width)
+                if _window_free(topology, spectrum, path, candidate):
+                    return ReferenceChoice(path, candidate, checked, windows, modulation.id)
     raise SpectrumUnavailable("reference found no feasible continuous interval")

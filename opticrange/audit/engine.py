@@ -6,8 +6,8 @@ from collections import Counter
 from typing import Iterable
 
 from ..errors import RepairPreconditionFailed, TopologyError
-from ..fiber import Topology, TopologyChange
-from ..impairment import BudgetPolicy, evaluate_path
+from ..fiber import TopologyChange
+from ..impairment import reevaluate_plan_sections
 from ..reservation import ReservationLedger, ReservationRecord
 from ..spectrum import ClaimPhase
 from .impact import ImpactIndex
@@ -18,6 +18,16 @@ from .reference import reference_claims_for_records
 class AuditEngine:
     def __init__(self, ledger: ReservationLedger) -> None:
         self.ledger = ledger
+
+    def _reevaluate(self, plan) -> object:
+        """Recompute budget using each section's pinned modulation format."""
+
+        return reevaluate_plan_sections(
+            self.ledger.topology,
+            (section.proof for section in plan.sections),
+            self.ledger.budget,
+            self.ledger.modulations,
+        )
 
     def _topology_findings(self, record: ReservationRecord) -> list[AuditFinding]:
         findings: list[AuditFinding] = []
@@ -69,7 +79,7 @@ class AuditEngine:
                     )
                 )
                 continue
-            proof = evaluate_path(topology, plan.span_ids, budget, plan.regeneration_nodes)
+            proof = self._reevaluate(plan)
             if not proof.feasible:
                 findings.append(
                     AuditFinding(
@@ -78,7 +88,8 @@ class AuditEngine:
                         record.service_id,
                         record.generation,
                         plan.role,
-                        "the current impairment policy rejects at least one transparent section",
+                        "the current impairment policy rejects at least one "
+                        "transparent section under its pinned modulation format",
                         plan.span_ids,
                         expected=True,
                         actual=False,

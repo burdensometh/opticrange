@@ -7,7 +7,12 @@ from itertools import combinations
 
 from ..errors import NoRouteError
 from ..fiber import PathCandidate, Topology, enumerate_paths
-from ..impairment import BudgetPolicy, evaluate_path
+from ..impairment import (
+    BudgetPolicy,
+    ModulationCatalog,
+    default_catalog,
+    evaluate_section,
+)
 from ..spectrum import SlotRange, SpectrumSnapshot, SpectrumState, first_fit
 from .model import Demand
 
@@ -82,11 +87,21 @@ def globally_feasible_pair(
     demand: Demand,
     *,
     path_limit: int = 64,
+    modulations: ModulationCatalog | None = None,
 ) -> PairSearchResult:
     """Exhaust all short candidates before selecting a pair; continuous paths only."""
 
     if demand.protection not in {"link", "srlg"}:
         raise NoRouteError("global pair search requires link or srlg protection")
+    catalog = modulations or default_catalog()
+    default_format = catalog.get(catalog.default_format_id)
+    if demand.is_bandwidth_driven:
+        occupied_width = (
+            default_format.payload_slots_for(demand.bandwidth_gbps)
+            + 2 * demand.guard_slots
+        )
+    else:
+        occupied_width = demand.occupied_slots
     paths = enumerate_paths(
         topology,
         demand.source,
@@ -103,18 +118,26 @@ def globally_feasible_pair(
         if not _disjoint(topology, left, right, demand.protection):
             continue
         disjoint += 1
-        left_proof = evaluate_path(topology, left.spans, budget)
-        right_proof = evaluate_path(topology, right.spans, budget)
+        left_proof = evaluate_section(
+            tuple(topology.spans[item] for item in left.spans),
+            budget,
+            catalog.get(catalog.default_format_id),
+        )
+        right_proof = evaluate_section(
+            tuple(topology.spans[item] for item in right.spans),
+            budget,
+            catalog.get(catalog.default_format_id),
+        )
         if not left_proof.feasible or not right_proof.feasible:
             continue
         left_fit = first_fit(
             state.common_free_ranges(topology, left.spans),
-            demand.occupied_slots,
+            occupied_width,
             alignment=demand.alignment,
         )
         right_fit = first_fit(
             state.common_free_ranges(topology, right.spans),
-            demand.occupied_slots,
+            occupied_width,
             alignment=demand.alignment,
         )
         if left_fit is None or right_fit is None:

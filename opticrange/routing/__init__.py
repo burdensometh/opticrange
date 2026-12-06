@@ -1,5 +1,12 @@
 """Lightpath planning."""
 
+from .joint import (
+    JointSearchResult,
+    PathSolution,
+    SectionAssignment,
+    joint_search,
+    solve_path,
+)
 from .model import Demand, LightpathPlan, PlanPair, PlanSection, SearchStats
 from .planner import LightpathPlanner
 from .reference import exhaustive_continuous_plan
@@ -16,4 +23,9 @@ __all__ = [
     "PairCandidate",
     "PairSearchResult",
     "globally_feasible_pair",
+    "JointSearchResult",
+    "PathSolution",
+    "SectionAssignment",
+    "joint_search",
+    "solve_path",
 ]

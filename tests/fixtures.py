@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from opticrange.fiber import FiberSpan, Node, Topology
-from opticrange.impairment import BudgetPolicy, RegeneratorPool
+from opticrange.impairment import BudgetPolicy, RegeneratorPool, default_catalog
 from opticrange.service import NetworkDefinition, NetworkService
 from opticrange.spectrum import GridSpec, SlotRange, SpectrumState
 
@@ -55,5 +55,7 @@ def regenerators() -> RegeneratorPool:
 
 def service(state_dir=None) -> NetworkService:
     pool = regenerators()
-    definition = NetworkDefinition(topology(), grid(), pool.snapshot(), budget())
+    definition = NetworkDefinition(
+        topology(), grid(), pool.snapshot(), budget(), default_catalog()
+    )
     return NetworkService(definition, state_dir=state_dir)
