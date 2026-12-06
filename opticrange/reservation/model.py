@@ -9,6 +9,7 @@ from typing import Mapping
 from ..codec import digest
 from ..errors import ValidationError
 from ..routing import LightpathPlan
+from ..temporal import TimeWindow
 
 
 class ReservationStatus(str, Enum):
@@ -48,6 +49,19 @@ class ReservationRecord:
         return self.status is ReservationStatus.COMMITTED
 
     @property
+    def window(self) -> TimeWindow | None:
+        """Absolute time window shared by every plan of this reservation."""
+        return self.working.demand.time_window
+
+    @property
+    def time_window(self) -> TimeWindow | None:
+        return self.window
+
+    @property
+    def schedule(self) -> TimeWindow | None:
+        return self.window
+
+    @property
     def plans(self) -> tuple[LightpathPlan, ...]:
         return (self.working,) if self.protection is None else (self.working, self.protection)
 
@@ -64,9 +78,12 @@ class ReservationRecord:
         )
 
     def to_dict(self) -> dict[str, object]:
+        window = self.window.to_dict() if self.window is not None else None
         return {
             "service_id": self.service_id,
             "generation": self.generation,
+            "time_window": window,
+            "window": self.window.to_list() if self.window is not None else None,
             "working": self.working.to_dict(),
             "protection": self.protection.to_dict() if self.protection else None,
             "transaction_id": self.transaction_id,
@@ -104,6 +121,15 @@ class ReservationReceipt:
     regenerator_revision: int
     ledger_revision: int
     replayed: bool = False
+    time_window: TimeWindow | None = None
+
+    @property
+    def window(self) -> TimeWindow | None:
+        return self.time_window
+
+    @property
+    def schedule(self) -> TimeWindow | None:
+        return self.time_window
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -117,4 +143,6 @@ class ReservationReceipt:
             "regenerator_revision": self.regenerator_revision,
             "ledger_revision": self.ledger_revision,
             "replayed": self.replayed,
+            "time_window": self.time_window.to_dict() if self.time_window is not None else None,
+            "window": self.time_window.to_list() if self.time_window is not None else None,
         }

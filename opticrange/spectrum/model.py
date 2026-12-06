@@ -8,6 +8,7 @@ from typing import Iterable, Mapping
 
 from ..codec import digest
 from ..errors import ValidationError
+from ..temporal import TimeWindow
 from .intervals import SlotRange, normalize_ranges
 
 
@@ -75,6 +76,7 @@ class Claim:
     transaction_id: str
     phase: ClaimPhase
     role: str = "working"
+    time_window: TimeWindow | None = None
 
     def __post_init__(self) -> None:
         if not self.span_id or not self.owner or not self.transaction_id:
@@ -85,6 +87,11 @@ class Claim:
             raise ValidationError("occupied interval must contain payload")
         if self.role not in {"working", "protection"}:
             raise ValidationError("claim role must be working or protection")
+
+    @property
+    def window(self) -> TimeWindow | None:
+        """Alias for :attr:`time_window`."""
+        return self.time_window
 
     @property
     def key(self) -> tuple[str, int, int, str, int]:
@@ -100,6 +107,7 @@ class Claim:
             self.transaction_id,
             ClaimPhase.COMMITTED,
             self.role,
+            self.time_window,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -112,10 +120,13 @@ class Claim:
             "transaction_id": self.transaction_id,
             "phase": self.phase.value,
             "role": self.role,
+            "time_window": self.time_window.to_dict() if self.time_window is not None else None,
+            "window": self.time_window.to_list() if self.time_window is not None else None,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "Claim":
+        window_raw = raw.get("time_window", raw.get("window"))
         return cls(
             span_id=str(raw["span_id"]),
             occupied=SlotRange.parse(raw["occupied"]),
@@ -125,6 +136,7 @@ class Claim:
             transaction_id=str(raw["transaction_id"]),
             phase=ClaimPhase(str(raw["phase"])),
             role=str(raw.get("role", "working")),
+            time_window=TimeWindow.coerce(window_raw),
         )
 
 

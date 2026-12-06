@@ -119,6 +119,7 @@ class AuditReport:
     repair_plan: RepairPlan
     checked_services: int
     checked_claims: int
+    timeline: object | None = None
 
     @property
     def healthy(self) -> bool:
@@ -127,6 +128,14 @@ class AuditReport:
     @property
     def identity(self) -> str:
         return digest(self.to_dict())
+
+    @property
+    def future_reservations(self) -> tuple[object, ...]:
+        return self.timeline.future if self.timeline is not None else ()
+
+    @property
+    def active_reservations(self) -> tuple[object, ...]:
+        return self.timeline.active if self.timeline is not None else ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -144,4 +153,5 @@ class AuditReport:
             "checked_services": self.checked_services,
             "checked_claims": self.checked_claims,
             "healthy": self.healthy,
+            "timeline": self.timeline.to_dict() if self.timeline is not None else None,
         }

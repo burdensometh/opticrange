@@ -9,6 +9,8 @@ The planner exposes four complete workflows:
 - reserve a link- or SRLG-disjoint primary/backup pair in one transaction;
 - audit existing lightpaths after topology, spectrum, loss-model or regenerator changes.
 
+On top of the permanent (all-time) reservations, every demand may carry an absolute half-open time window `[start, end)` in deterministic integer ticks (`Demand(..., time_window=TimeWindow(start, end))`, also accepted as `window=` or a `[start, end]` list). The same frequency slot or regenerator channel is then reusable by services whose windows are time-disjoint; windows that only touch at an endpoint (`[a, b)` and `[b, c)`) do not conflict. A protected pair attaches the same full window to every claim of both paths. Release stays generation-scoped, so early release removes only the named generation and never alters adjacent windows; reopening a service reuses the stored absolute window, so the deadline is never re-anchored or extended (including after a state-directory reload). `NetworkService.timeline(now)` (and `audit(..., now=)`) classifies active records into `future` / `active` / `expired` groups and reports `TimeConflict` records with the overlapping time segment and both owners; booking a resource clash raises `TemporalConflict` (catchable as `ReservationConflict`, `SpectrumUnavailable` or `RegeneratorUnavailable`) carrying the structured conflicts. The `examples/time-windows-v1.json` scenario exercises reuse, a protected window and the timeline/audit views.
+
 All decisions are deterministic. A plan records the exact topology, spectrum, impairment and inventory revisions used to create it. The reservation layer rejects a stale plan instead of silently committing it against changed resources. Spectrum claims have owners, generations and transaction phases, so replayed release messages cannot erase a newer incarnation of a service.
 
 ## Quick start
@@ -21,6 +23,7 @@ python -m opticrange validate examples/diamond-v1.json
 python -m opticrange run examples/continuous-v1.json --state var/demo-state
 python -m opticrange run examples/protected-v1.json --state var/protected-state
 python -m opticrange audit examples/change-audit-v1.json --state var/protected-state
+python -m opticrange run examples/time-windows-v1.json --state var/time-state
 ```
 
 `run` prints a JSON receipt containing the chosen fiber path, slot intervals, per-section loss proof, regenerator use and committed resource generation. Repeating the same request ID returns the existing receipt when the demand is identical; reusing the ID for different content is rejected.

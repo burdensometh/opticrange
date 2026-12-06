@@ -4,6 +4,7 @@ from opticrange.fiber import FiberSpan, Node, Topology
 from opticrange.impairment import BudgetPolicy, RegeneratorPool
 from opticrange.service import NetworkDefinition, NetworkService
 from opticrange.spectrum import GridSpec, SlotRange, SpectrumState
+from opticrange.temporal import TimeWindow
 
 
 def topology() -> Topology:
@@ -53,7 +54,22 @@ def regenerators() -> RegeneratorPool:
     return RegeneratorPool({"E": {"default": 2}, "F": {"default": 1}})
 
 
-def service(state_dir=None) -> NetworkService:
+def service(state_dir=None, now: int | None = None, clock: int | None = None) -> NetworkService:
     pool = regenerators()
     definition = NetworkDefinition(topology(), grid(), pool.snapshot(), budget())
-    return NetworkService(definition, state_dir=state_dir)
+    return NetworkService(
+        definition,
+        state_dir=state_dir,
+        now=now,
+        clock=clock,
+    )
+
+
+def timed_service(state_dir=None, now: int = 0) -> NetworkService:
+    """Fixture service with an injected logical clock for time-window tests."""
+    return service(state_dir=state_dir, now=now)
+
+
+def window(start: int, end: int) -> TimeWindow:
+    """Construct an absolute half-open time window in fixture clock ticks."""
+    return TimeWindow(start, end)

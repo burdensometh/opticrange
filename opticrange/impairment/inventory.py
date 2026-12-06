@@ -7,7 +7,14 @@ from enum import Enum
 from typing import Iterable, Mapping
 
 from ..codec import digest
-from ..errors import RegeneratorUnavailable, ReservationConflict, ValidationError
+from ..errors import RegeneratorUnavailable, ReservationConflict, TemporalConflict, ValidationError
+from ..temporal import (
+    TimeConflict,
+    TimeWindow,
+    peak_concurrent_units,
+    window_intersection,
+    window_overlaps,
+)
 
 
 class RegeneratorPhase(str, Enum):
@@ -24,12 +31,21 @@ class RegeneratorClaim:
     capability: str = "default"
     units: int = 1
     phase: RegeneratorPhase = RegeneratorPhase.PREPARED
+    time_window: TimeWindow | None = None
+    role: str = "working"
 
     def __post_init__(self) -> None:
         if not self.node_id or not self.owner or not self.transaction_id or not self.capability:
             raise ValidationError("regenerator claim identifiers cannot be empty")
         if self.generation < 1 or self.units < 1:
             raise ValidationError("regenerator generation and units must be positive")
+        if self.role not in {"working", "protection", "regenerator"}:
+            raise ValidationError("regenerator claim role is invalid")
+
+    @property
+    def window(self) -> TimeWindow | None:
+        """Alias for :attr:`time_window`."""
+        return self.time_window
 
     def committed(self) -> "RegeneratorClaim":
         return RegeneratorClaim(
@@ -40,6 +56,8 @@ class RegeneratorClaim:
             self.capability,
             self.units,
             RegeneratorPhase.COMMITTED,
+            self.time_window,
+            self.role,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -51,10 +69,14 @@ class RegeneratorClaim:
             "capability": self.capability,
             "units": self.units,
             "phase": self.phase.value,
+            "role": self.role,
+            "time_window": self.time_window.to_dict() if self.time_window is not None else None,
+            "window": self.time_window.to_list() if self.time_window is not None else None,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "RegeneratorClaim":
+        window_raw = raw.get("time_window", raw.get("window"))
         return cls(
             str(raw["node_id"]),
             str(raw["owner"]),
@@ -63,6 +85,8 @@ class RegeneratorClaim:
             str(raw.get("capability", "default")),
             int(raw.get("units", 1)),
             RegeneratorPhase(str(raw.get("phase", "prepared"))),
+            TimeWindow.coerce(window_raw),
+            str(raw.get("role", "working")),
         )
 
 
@@ -76,20 +100,22 @@ class RegeneratorSnapshot:
     def identity(self) -> str:
         return digest(self.to_dict())
 
-    def used(self, node_id: str, capability: str = "default") -> int:
+    def used(self, node_id: str, capability: str = "default", window: TimeWindow | None = None) -> int:
         return sum(
             item.units
             for item in self.claims
-            if item.node_id == node_id and item.capability == capability
+            if item.node_id == node_id
+            and item.capability == capability
+            and window_overlaps(item.time_window, window)
         )
 
-    def available(self, node_id: str, capability: str = "default") -> int:
+    def available(self, node_id: str, capability: str = "default", window: TimeWindow | None = None) -> int:
         capacity = int(self.capacities.get(node_id, {}).get(capability, 0))
-        return capacity - self.used(node_id, capability)
+        return capacity - self.used(node_id, capability, window)
 
-    def capable_nodes(self, capability: str = "default") -> frozenset[str]:
+    def capable_nodes(self, capability: str = "default", window: TimeWindow | None = None) -> frozenset[str]:
         return frozenset(
-            node for node in self.capacities if self.available(node, capability) > 0
+            node for node in self.capacities if self.available(node, capability, window) > 0
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -142,26 +168,44 @@ class RegeneratorPool:
     def snapshot(self) -> RegeneratorSnapshot:
         return RegeneratorSnapshot(self.capacities, tuple(self._claims), self.revision)
 
-    def _used(self, node_id: str, capability: str) -> int:
+    def _used(self, node_id: str, capability: str, window: TimeWindow | None = None) -> int:
         return sum(
             item.units
             for item in self._claims
-            if item.node_id == node_id and item.capability == capability
+            if item.node_id == node_id
+            and item.capability == capability
+            and window_overlaps(item.time_window, window)
         )
 
-    def available(self, node_id: str, capability: str = "default") -> int:
-        return self.capacities.get(node_id, {}).get(capability, 0) - self._used(node_id, capability)
+    def available(self, node_id: str, capability: str = "default", window: TimeWindow | None = None) -> int:
+        return self.capacities.get(node_id, {}).get(capability, 0) - self._used(
+            node_id, capability, window
+        )
 
-    def capable_nodes(self, capability: str = "default") -> frozenset[str]:
+    def capable_nodes(self, capability: str = "default", window: TimeWindow | None = None) -> frozenset[str]:
         return frozenset(
-            node for node in self.capacities if self.available(node, capability) > 0
+            node
+            for node in self.capacities
+            if self.available(node, capability, window) > 0
         )
 
     def _validate_capacity(self) -> None:
-        for claim in self._claims:
-            capacity = self.capacities.get(claim.node_id, {}).get(claim.capability, 0)
-            if self._used(claim.node_id, claim.capability) > capacity:
-                raise ValidationError(f"regenerator claims exceed capacity at {claim.node_id}")
+        keys = {(claim.node_id, claim.capability) for claim in self._claims}
+        for node_id, capability in sorted(keys):
+            capacity = self.capacities.get(node_id, {}).get(capability, 0)
+            claims = [
+                item
+                for item in self._claims
+                if item.node_id == node_id and item.capability == capability
+            ]
+            peak = peak_concurrent_units(
+                (item.time_window, item.units) for item in claims
+            )
+            if peak > capacity:
+                raise ValidationError(
+                    f"regenerator claims exceed capacity at {node_id}/{capability}: "
+                    f"peak {peak} > capacity {capacity}"
+                )
 
     def prepare(self, claims: Iterable[RegeneratorClaim], *, expected_revision: int) -> int:
         batch = tuple(claims)
@@ -169,17 +213,49 @@ class RegeneratorPool:
             raise ReservationConflict(
                 f"regenerator revision changed: expected {expected_revision}, actual {self.revision}"
             )
-        additions: dict[tuple[str, str], int] = {}
         for claim in batch:
             if claim.phase is not RegeneratorPhase.PREPARED:
                 raise ValidationError("new regenerator claims must be prepared")
-            key = (claim.node_id, claim.capability)
-            additions[key] = additions.get(key, 0) + claim.units
-        for (node, capability), units in additions.items():
-            if self.available(node, capability) < units:
+        touched = {(claim.node_id, claim.capability) for claim in batch}
+        for node_id, capability in sorted(touched):
+            capacity = self.capacities.get(node_id, {}).get(capability, 0)
+            combined = [
+                item
+                for item in (*self._claims, *batch)
+                if item.node_id == node_id and item.capability == capability
+            ]
+            peak = peak_concurrent_units(
+                (item.time_window, item.units) for item in combined
+            )
+            if peak <= capacity:
+                continue
+            conflicts = explain_regenerator_conflicts(
+                node_id, capability, combined, capacity=capacity, concurrent=peak
+            )
+            timed = [
+                conflict
+                for conflict in conflicts
+                if conflict.time_overlap is not None
+                or conflict.window_a is not None
+                or conflict.window_b is not None
+            ]
+            if capacity <= 0 or not timed:
                 raise RegeneratorUnavailable(
-                    f"{node}/{capability}: needs {units}, available {self.available(node, capability)}"
+                    f"{node_id}/{capability}: needs capacity at "
+                    f"peak {peak}, available {capacity}"
                 )
+            first = conflicts[0] if conflicts else None
+            detail = ""
+            if first is not None and first.time_overlap is not None:
+                detail = (
+                    f" during {first.time_overlap} with "
+                    f"{first.owner_b}@{first.generation_b}"
+                )
+            raise TemporalConflict(
+                f"regenerator channel {node_id}/{capability} is over capacity "
+                f"at overlapping time{detail} (peak {peak} > capacity {capacity})",
+                tuple(conflicts),
+            )
         if batch:
             self._claims.extend(batch)
             self.revision += 1
@@ -229,3 +305,54 @@ class RegeneratorPool:
     @classmethod
     def from_snapshot(cls, snapshot: RegeneratorSnapshot) -> "RegeneratorPool":
         return cls(snapshot.capacities, snapshot.claims, snapshot.revision)
+
+
+def explain_regenerator_conflicts(
+    node_id: str,
+    capability: str,
+    claims: Iterable[RegeneratorClaim],
+    *,
+    capacity: int | None = None,
+    concurrent: int | None = None,
+) -> tuple[TimeConflict, ...]:
+    """Pairwise time-overlap explanations for one regenerator channel."""
+    items = tuple(
+        claim
+        for claim in claims
+        if claim.node_id == node_id and claim.capability == capability
+    )
+    result: list[TimeConflict] = []
+    for index, left in enumerate(items):
+        for right in items[index + 1 :]:
+            if not window_overlaps(left.time_window, right.time_window):
+                continue
+            overlap = window_intersection(left.time_window, right.time_window)
+            if left.time_window is None and right.time_window is None:
+                overlap = None
+            message = (
+                f"regenerator {node_id}/{capability} claimed by "
+                f"{left.owner}@{left.generation} ({left.role}) and "
+                f"{right.owner}@{right.generation} ({right.role})"
+            )
+            if overlap is not None:
+                message += f" during {overlap}"
+            result.append(
+                TimeConflict(
+                    kind="regenerator",
+                    resource=node_id,
+                    channel=capability,
+                    owner_a=left.owner,
+                    generation_a=left.generation,
+                    role_a=left.role,
+                    window_a=left.time_window,
+                    owner_b=right.owner,
+                    generation_b=right.generation,
+                    role_b=right.role,
+                    window_b=right.time_window,
+                    time_overlap=overlap,
+                    capacity=capacity,
+                    concurrent=concurrent,
+                    message=message,
+                )
+            )
+    return tuple(result)

@@ -6,6 +6,7 @@ from .state import SpectrumState
 from .legacy import LegacySpectrumV1, LegacyMigrationResult, MigrationOwner, migrate_ownerless_v1
 from .index import MaskFit, SpanMask, SpectrumMaskIndex
 from .metrics import NetworkSpectrumMetrics, PathContinuityMetric, SpanFragmentation, network_metrics, path_continuity
+from ..temporal import TimeConflict, TimeWindow, TimeRange, AbsoluteTimeWindow
 
 __all__ = [
     "SlotRange",
@@ -29,4 +30,8 @@ __all__ = [
     "SpanFragmentation",
     "network_metrics",
     "path_continuity",
+    "TimeWindow",
+    "TimeRange",
+    "AbsoluteTimeWindow",
+    "TimeConflict",
 ]

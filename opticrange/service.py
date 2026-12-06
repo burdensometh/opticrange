@@ -11,8 +11,10 @@ from .errors import ValidationError
 from .fiber import FiberSpan, Topology, TopologyChange, TopologyStore
 from .impairment import BudgetPolicy, RegeneratorPool, RegeneratorSnapshot
 from .reservation import ReservationLedger, ReservationReceipt
+from .reservation.timeline import TimelineReport, build_timeline
 from .routing import Demand, LightpathPlan, LightpathPlanner, PlanPair
 from .spectrum import GridSpec, SpectrumSnapshot, SpectrumState
+from .temporal import TimeWindow, resolve_now
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +71,11 @@ class NetworkService:
         definition: NetworkDefinition,
         *,
         state_dir: str | Path | None = None,
+        now: int | None = None,
+        clock: int | None = None,
     ) -> None:
         self.definition = definition
+        self.now = now if now is not None else clock
         self.topologies = TopologyStore(definition.topology)
         spectrum = SpectrumState(definition.grid)
         regenerators = RegeneratorPool.from_snapshot(definition.regenerators)
@@ -80,6 +85,7 @@ class NetworkService:
                 definition.budget,
                 spectrum,
                 regenerators,
+                now=self.now,
             )
         else:
             self.ledger = ReservationLedger.open(
@@ -88,6 +94,7 @@ class NetworkService:
                 spectrum,
                 regenerators,
                 state_dir,
+                now=self.now,
             )
 
     @property
@@ -112,11 +119,72 @@ class NetworkService:
             return planner.plan(demand)
         return planner.plan_protected(demand)
 
-    def reserve(self, demand: Demand) -> ReservationReceipt:
+    def reserve(self, demand: Demand, now: int | None = None) -> ReservationReceipt:
+        existing = self.ledger.active(demand.id)
+        if existing is not None:
+            # Idempotent re-submission of the exact same demand (including its
+            # absolute time window and protection shape) returns the existing
+            # receipt instead of re-planning against the now-occupied state.
+            same_demand = existing.working.demand.identity == demand.identity
+            same_protection = (
+                existing.protection is None and demand.protection == "none"
+            ) or (
+                existing.protection is not None
+                and demand.protection != "none"
+                and existing.protection.demand.identity == demand.identity
+            )
+            if same_demand and same_protection:
+                return self.ledger._receipt(existing, replayed=True)
+        clock = resolve_now(now if now is not None else self.now)
+        window = demand.time_window
+        if clock is not None and window is not None:
+            window.ensure_not_past(clock)
         return self.ledger.reserve(self.plan(demand))
 
     def release(self, service_id: str, generation: int | None = None) -> dict[str, object]:
         return self.ledger.release(service_id, generation).to_dict()
+
+    def reopen(self, service_id: str, generation: int | None = None) -> ReservationReceipt:
+        """Re-book the newest (or named) generation preserving its absolute window."""
+        return self.ledger.reopen(service_id, generation)
+
+    def timeline(self, now: int | object | None = None) -> TimelineReport:
+        """Classify active reservations as future/active/expired with conflicts."""
+        return build_timeline(self.ledger, now if now is not None else self.now)
+
+    # Descriptive aliases for the time-aware query surface.
+    def query(self, now: int | object | None = None) -> TimelineReport:
+        return self.timeline(now)
+
+    def schedule(self, now: int | object | None = None) -> TimelineReport:
+        return self.timeline(now)
+
+    def reservations_at(self, now: int | object | None = None) -> TimelineReport:
+        return self.timeline(now)
+
+    def time_timeline(self, now: int | object | None = None) -> TimelineReport:
+        return self.timeline(now)
+
+    def time_conflicts(self, now: int | object | None = None) -> tuple[object, ...]:
+        return self.timeline(now).conflicts
+
+    def conflicts(self, now: int | object | None = None) -> tuple[object, ...]:
+        """All temporal resource conflicts visible at ``now``."""
+        return self.timeline(now).conflicts
+
+    def future_reservations(self, now: int | object | None = None) -> tuple[object, ...]:
+        return self.timeline(now).future
+
+    def active_reservations(self, now: int | object | None = None) -> tuple[object, ...]:
+        return self.timeline(now).active
+
+    def reservations(self, now: int | object | None = None) -> TimelineReport:
+        """Alias for :meth:`timeline`."""
+        return self.timeline(now)
+
+    def list_reservations(self, now: int | object | None = None) -> dict[str, object]:
+        """Serialised timeline with separate future/active groups."""
+        return self.timeline(now).to_dict()
 
     def apply_topology_change(
         self,
@@ -137,8 +205,8 @@ class NetworkService:
     def change_budget(self, budget: BudgetPolicy) -> None:
         self.ledger.replace_budget(budget)
 
-    def audit(self, change: TopologyChange | None = None) -> AuditReport:
-        return AuditEngine(self.ledger).run(change)
+    def audit(self, change: TopologyChange | None = None, now: int | None = None) -> AuditReport:
+        return AuditEngine(self.ledger).run(change, now)
 
     def snapshot(self) -> dict[str, object]:
         return {

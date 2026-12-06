@@ -104,7 +104,9 @@ class LightpathPlanner:
             if not proof.feasible:
                 rejected_budget += 1
                 continue
-            ranges = self._spectrum_state.common_free_ranges(self.topology, path.spans)
+            ranges = self._spectrum_state.common_free_ranges(
+                self.topology, path.spans, window=demand.time_window
+            )
             scans += len(ranges)
             fit = first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
             if fit is None:
@@ -155,7 +157,9 @@ class LightpathPlanner:
         )
         if not paths:
             raise NoRouteError(f"no path for {demand.source}->{demand.target}")
-        capable = self.regenerators.capable_nodes(demand.regenerator_capability)
+        capable = self.regenerators.capable_nodes(
+            demand.regenerator_capability, window=demand.time_window
+        )
         rejected_budget = 0
         rejected_spectrum = 0
         scans = 0
@@ -167,7 +171,11 @@ class LightpathPlanner:
             sections: list[PlanSection] = []
             spectrum_failed = False
             for index, section_proof in enumerate(proof.sections):
-                ranges = self._spectrum_state.common_free_ranges(self.topology, section_proof.span_ids)
+                ranges = self._spectrum_state.common_free_ranges(
+                    self.topology,
+                    section_proof.span_ids,
+                    window=demand.time_window,
+                )
                 scans += len(ranges)
                 occupied = first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
                 if occupied is None:

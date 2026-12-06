@@ -42,18 +42,31 @@ class ScenarioRunner:
             raise ValidationError("plan/reserve step requires demand object")
         return Demand.from_dict(raw)
 
+    @staticmethod
+    def _now(step: Mapping[str, object]) -> int | None:
+        value = step.get("now")
+        return int(value) if value is not None else None
+
     def execute(self, step: Mapping[str, object]) -> object:
         operation = str(step.get("op", ""))
         if operation == "plan":
             return self.service.plan(self._demand(step)).to_dict()
         if operation == "reserve":
-            return self.service.reserve(self._demand(step)).to_dict()
+            return self.service.reserve(self._demand(step), now=self._now(step)).to_dict()
         if operation == "release":
             generation = step.get("generation")
             return self.service.release(
                 str(step.get("service_id", "")),
                 int(generation) if generation is not None else None,
             )
+        if operation == "reopen":
+            generation = step.get("generation")
+            return self.service.reopen(
+                str(step.get("service_id", "")),
+                int(generation) if generation is not None else None,
+            ).to_dict()
+        if operation in {"timeline", "query", "schedule", "time_timeline", "reservations", "time_query", "time"}:
+            return self.service.timeline(self._now(step)).to_dict()
         if operation == "topology_update":
             updates = tuple(FiberSpan.from_dict(item) for item in step.get("updates", []))
             removals = tuple(str(item) for item in step.get("removals", []))
@@ -77,7 +90,10 @@ class ScenarioRunner:
             self.service.change_budget(budget)
             return {"budget_policy_identity": budget.identity, "version": budget.version}
         if operation == "audit":
-            return self.service.audit(self._last_change if step.get("since_last_change", True) else None).to_dict()
+            return self.service.audit(
+                self._last_change if step.get("since_last_change", True) else None,
+                now=self._now(step),
+            ).to_dict()
         if operation == "inspect":
             return self.service.snapshot()
         raise ValidationError(f"unsupported scenario operation {operation!r}")

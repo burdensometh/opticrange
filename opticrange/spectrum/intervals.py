@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator
 
 from ..errors import ValidationError
+from ..temporal import TimeWindow, TimeRange
 
 
 @dataclass(frozen=True, order=True, slots=True)

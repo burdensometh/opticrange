@@ -9,9 +9,10 @@ from ..codec import digest
 from ..errors import ValidationError
 from ..impairment import PathProof, SectionProof
 from ..spectrum import SlotRange
+from ..temporal import TimeWindow
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class Demand:
     id: str
     source: str
@@ -25,6 +26,52 @@ class Demand:
     max_hops: int = 12
     candidate_limit: int = 32
     metadata: tuple[tuple[str, str], ...] = ()
+    time_window: TimeWindow | None = None
+
+    def __init__(
+        self,
+        id: str,
+        source: str,
+        target: str,
+        payload_slots: int,
+        guard_slots: int = 1,
+        alignment: int = 1,
+        allow_regeneration: bool = False,
+        regenerator_capability: str = "default",
+        protection: str = "none",
+        max_hops: int = 12,
+        candidate_limit: int = 32,
+        metadata: tuple[tuple[str, str], ...] = (),
+        time_window: TimeWindow | Mapping[str, object] | list[int] | tuple[int, ...] | None = None,
+        window: TimeWindow | Mapping[str, object] | list[int] | tuple[int, ...] | None = None,
+        time_range: TimeWindow | Mapping[str, object] | list[int] | tuple[int, ...] | None = None,
+        time: TimeWindow | Mapping[str, object] | list[int] | tuple[int, ...] | None = None,
+        schedule: TimeWindow | Mapping[str, object] | list[int] | tuple[int, ...] | None = None,
+    ) -> None:
+        resolved = time_window if time_window is not None else (
+            window if window is not None else (
+                time_range if time_range is not None else (time if time is not None else schedule)
+            )
+        )
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "target", target)
+        object.__setattr__(self, "payload_slots", payload_slots)
+        object.__setattr__(self, "guard_slots", guard_slots)
+        object.__setattr__(self, "alignment", alignment)
+        object.__setattr__(self, "allow_regeneration", allow_regeneration)
+        object.__setattr__(self, "regenerator_capability", regenerator_capability)
+        object.__setattr__(self, "protection", protection)
+        object.__setattr__(self, "max_hops", max_hops)
+        object.__setattr__(self, "candidate_limit", candidate_limit)
+        object.__setattr__(self, "metadata", tuple(metadata))
+        object.__setattr__(self, "time_window", TimeWindow.coerce(resolved))
+        self.__post_init__()
+
+    @property
+    def window(self) -> TimeWindow | None:
+        """Alias for :attr:`time_window`."""
+        return self.time_window
 
     def __post_init__(self) -> None:
         if not self.id or not self.source or not self.target:
@@ -50,6 +97,7 @@ class Demand:
         return digest(self.to_dict())
 
     def to_dict(self) -> dict[str, object]:
+        window = self.time_window.to_dict() if self.time_window is not None else None
         return {
             "id": self.id,
             "source": self.source,
@@ -63,6 +111,8 @@ class Demand:
             "max_hops": self.max_hops,
             "candidate_limit": self.candidate_limit,
             "metadata": dict(self.metadata),
+            "time_window": window,
+            "window": window,
         }
 
     @classmethod
@@ -70,6 +120,7 @@ class Demand:
         metadata = raw.get("metadata", {})
         if not isinstance(metadata, Mapping):
             raise ValidationError("demand metadata must be an object")
+        window_raw = raw.get("time_window", raw.get("window", raw.get("time_range")))
         return cls(
             id=str(raw.get("id", "")),
             source=str(raw.get("source", "")),
@@ -83,6 +134,7 @@ class Demand:
             max_hops=int(raw.get("max_hops", 12)),
             candidate_limit=int(raw.get("candidate_limit", 32)),
             metadata=tuple(sorted((str(key), str(value)) for key, value in metadata.items())),
+            time_window=TimeWindow.coerce(window_raw),
         )
 
 

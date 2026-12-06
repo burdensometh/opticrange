@@ -1,0 +1,27 @@
+{
+  "format": "opticrange-scenario-v1",
+  "network": {
+    "topology": {
+      "name": "time-windows-demo", "revision": 1,
+      "nodes": [{"id": "A"}, {"id": "B"}, {"id": "C"}, {"id": "D"}],
+      "spans": [
+        {"id": "AB", "source": "A", "target": "B", "length_km": 45, "srlgs": ["north"], "slot_bands": [[0, 64]]},
+        {"id": "BD", "source": "B", "target": "D", "length_km": 45, "srlgs": ["north"], "slot_bands": [[0, 64]]},
+        {"id": "AC", "source": "A", "target": "C", "length_km": 50, "srlgs": ["south"], "slot_bands": [[0, 64]]},
+        {"id": "CD", "source": "C", "target": "D", "length_km": 50, "srlgs": ["south"], "slot_bands": [[0, 64]]}
+      ]
+    },
+    "grid": {"slots": 64, "spacing_ghz": 6.25, "reserved": [[30, 34]]},
+    "regenerators": {"capacities": {}, "claims": [], "revision": 1},
+    "budget": {"version": "demo-v1", "max_section_loss_db": 26, "max_section_length_km": 110, "launch_osnr_db": 32, "min_osnr_db": 12}
+  },
+  "steps": [
+    {"op": "reserve", "demand": {"id": "tw-alpha", "source": "A", "target": "D", "payload_slots": 4, "guard_slots": 1, "time_window": [100, 200]}},
+    {"op": "reserve", "demand": {"id": "tw-beta", "source": "A", "target": "D", "payload_slots": 4, "guard_slots": 1, "time_window": [200, 300]}},
+    {"op": "reserve", "demand": {"id": "tw-protected", "source": "A", "target": "D", "payload_slots": 5, "guard_slots": 1, "protection": "srlg", "time_window": {"start": 400, "end": 500}}},
+    {"op": "timeline", "now": 150},
+    {"op": "timeline", "now": 250},
+    {"op": "audit", "now": 250},
+    {"op": "inspect"}
+  ]
+}

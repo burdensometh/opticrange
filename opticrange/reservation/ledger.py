@@ -15,7 +15,7 @@ from ..impairment import (
     RegeneratorPhase,
     RegeneratorPool,
 )
-from ..routing import LightpathPlan, PlanPair
+from ..routing import LightpathPlan, LightpathPlanner, PlanPair
 from ..spectrum import Claim, ClaimPhase, SpectrumState
 from .model import ReservationRecord, ReservationReceipt, ReservationStatus
 from .store import ReservationStore
@@ -60,6 +60,8 @@ class ReservationLedger:
         *,
         state_dir: str | Path | None = None,
         failpoint: Failpoint | None = None,
+        now: int | None = None,
+        clock: int | None = None,
     ) -> None:
         self.topology = topology
         self.budget = budget
@@ -67,6 +69,7 @@ class ReservationLedger:
         self.regenerators = regenerators
         self.revision = 1
         self.sequence = 0
+        self.now = now if now is not None else clock
         self._records: dict[tuple[str, int], ReservationRecord] = {}
         self._active: dict[str, int] = {}
         self._store = ReservationStore(state_dir) if state_dir is not None else None
@@ -79,6 +82,24 @@ class ReservationLedger:
     def active(self, service_id: str) -> ReservationRecord | None:
         generation = self._active.get(service_id)
         return self._records.get((service_id, generation)) if generation is not None else None
+
+    def latest_record(
+        self, service_id: str, generation: int | None = None
+    ) -> ReservationRecord | None:
+        """Return the record for ``generation`` or the newest generation of a service."""
+        if generation is not None:
+            return self._records.get((service_id, generation))
+        generations = [gen for owner, gen in self._records if owner == service_id]
+        if not generations:
+            return None
+        return self._records[(service_id, max(generations))]
+
+    def timeline(self, now: int | None = None):
+        """Time-classified view of active reservations and temporal conflicts."""
+        from .timeline import build_timeline
+
+        clock = self.now if now is None else now
+        return build_timeline(self, clock if clock is not None else 0)
 
     def _next_generation(self, service_id: str) -> int:
         values = [generation for owner, generation in self._records if owner == service_id]
@@ -135,6 +156,7 @@ class ReservationLedger:
         spectrum: list[Claim] = []
         regenerators: list[RegeneratorClaim] = []
         for plan in plans:
+            window = plan.demand.time_window
             for span_id, occupied, payload in plan.all_claims():
                 spectrum.append(
                     Claim(
@@ -146,6 +168,7 @@ class ReservationLedger:
                         transaction_id,
                         ClaimPhase.PREPARED,
                         plan.role,
+                        window,
                     )
                 )
             for node in plan.regeneration_nodes:
@@ -158,6 +181,8 @@ class ReservationLedger:
                         plan.demand.regenerator_capability,
                         1,
                         RegeneratorPhase.PREPARED,
+                        window,
+                        plan.role,
                     )
                 )
         return tuple(spectrum), tuple(regenerators)
@@ -174,6 +199,7 @@ class ReservationLedger:
             regenerator_revision=self.regenerators.revision,
             ledger_revision=self.revision,
             replayed=replayed,
+            time_window=record.window,
         )
 
     def reserve(self, plan_or_pair: LightpathPlan | PlanPair) -> ReservationReceipt:
@@ -327,6 +353,33 @@ class ReservationLedger:
             raise ValidationError("cannot replace topology with an older revision")
         self.topology = topology
 
+    def reopen(
+        self,
+        service_id: str,
+        generation: int | None = None,
+    ) -> ReservationReceipt:
+        """Re-book a service from its stored demand.
+
+        The absolute time window is taken from the original demand, so
+        reopening never re-anchors or extends the deadline.  A new generation
+        is allocated for the incarnation.
+        """
+        record = self.latest_record(service_id, generation)
+        if record is None:
+            raise ReservationConflict(f"service {service_id} has no reservation to reopen")
+        demand = record.working.demand
+        planner = LightpathPlanner(
+            self.topology,
+            self.spectrum.snapshot(),
+            self.regenerators.snapshot(),
+            self.budget,
+        )
+        if demand.protection == "none":
+            planned: LightpathPlan | PlanPair = planner.plan(demand)
+        else:
+            planned = planner.plan_protected(demand)
+        return self.reserve(planned)
+
     def replace_budget(self, budget: BudgetPolicy) -> None:
         self.budget = budget
 
@@ -343,7 +396,10 @@ class ReservationLedger:
         state_dir: str | Path,
         *,
         failpoint: Failpoint | None = None,
+        now: int | None = None,
+        clock: int | None = None,
     ) -> "ReservationLedger":
+        effective_now = now if now is not None else clock
         store = ReservationStore(state_dir)
         loaded = store.load()
         if loaded is None:
@@ -354,6 +410,7 @@ class ReservationLedger:
                 regenerators,
                 state_dir=state_dir,
                 failpoint=failpoint,
+                now=effective_now,
             )
             ledger._persist()
             return ledger
@@ -365,6 +422,7 @@ class ReservationLedger:
             RegeneratorPool.from_snapshot(regenerator_snapshot),
             state_dir=state_dir,
             failpoint=failpoint,
+            now=effective_now,
         )
         ledger.revision = revision
         ledger.sequence = sequence

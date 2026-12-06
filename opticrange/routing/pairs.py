@@ -108,12 +108,12 @@ def globally_feasible_pair(
         if not left_proof.feasible or not right_proof.feasible:
             continue
         left_fit = first_fit(
-            state.common_free_ranges(topology, left.spans),
+            state.common_free_ranges(topology, left.spans, window=demand.time_window),
             demand.occupied_slots,
             alignment=demand.alignment,
         )
         right_fit = first_fit(
-            state.common_free_ranges(topology, right.spans),
+            state.common_free_ranges(topology, right.spans, window=demand.time_window),
             demand.occupied_slots,
             alignment=demand.alignment,
         )

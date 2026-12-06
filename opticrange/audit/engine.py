@@ -9,6 +9,7 @@ from ..errors import RepairPreconditionFailed, TopologyError
 from ..fiber import Topology, TopologyChange
 from ..impairment import BudgetPolicy, evaluate_path
 from ..reservation import ReservationLedger, ReservationRecord
+from ..reservation.timeline import TimelineReport, build_timeline
 from ..spectrum import ClaimPhase
 from .impact import ImpactIndex
 from .model import AuditFinding, AuditReport, FindingSeverity, RepairAction, RepairPlan
@@ -243,7 +244,122 @@ class AuditEngine:
             )
         return findings, repairs, len(spectrum_snapshot.claims)
 
-    def run(self, change: TopologyChange | None = None) -> AuditReport:
+    def _time_findings(
+        self, timeline: TimelineReport
+    ) -> tuple[list[AuditFinding], list[RepairAction], set[str]]:
+        findings: list[AuditFinding] = []
+        repairs: list[RepairAction] = []
+        affected: set[str] = set()
+        for entry in timeline.future:
+            window = entry.time_window
+            findings.append(
+                AuditFinding(
+                    "future_reservation",
+                    FindingSeverity.INFO,
+                    entry.service_id,
+                    entry.generation,
+                    None,
+                    f"reservation is a future absolute time window {window} at now={timeline.now}",
+                    (f"time:{window.start}-{window.end}",) if window else (),
+                    expected="future",
+                    actual=entry.status,
+                )
+            )
+            affected.add(entry.service_id)
+        for entry in timeline.active:
+            if entry.time_window is None:
+                continue
+            findings.append(
+                AuditFinding(
+                    "active_reservation",
+                    FindingSeverity.INFO,
+                    entry.service_id,
+                    entry.generation,
+                    None,
+                    f"reservation is currently active during absolute window {entry.time_window} "
+                    f"at now={timeline.now}",
+                    (f"time:{entry.time_window.start}-{entry.time_window.end}",),
+                    expected="active",
+                    actual=entry.status,
+                )
+            )
+            affected.add(entry.service_id)
+        for conflict in timeline.conflicts:
+            overlap = conflict.time_overlap
+            resources = [
+                f"{conflict.kind}:{conflict.resource}",
+                f"time:{overlap.start}-{overlap.end}" if overlap is not None else "time:all",
+                f"owner:{conflict.owner_b}@{conflict.generation_b}",
+            ]
+            if conflict.channel:
+                resources.append(f"channel:{conflict.channel}")
+            findings.append(
+                AuditFinding(
+                    "temporal_conflict",
+                    FindingSeverity.CRITICAL,
+                    conflict.owner_a,
+                    conflict.generation_a,
+                    conflict.role_a,
+                    conflict.message,
+                    tuple(resources),
+                    expected="time-disjoint reuse",
+                    actual=conflict.to_dict(),
+                )
+            )
+            findings.append(
+                AuditFinding(
+                    "temporal_conflict",
+                    FindingSeverity.CRITICAL,
+                    conflict.owner_b,
+                    conflict.generation_b,
+                    conflict.role_b,
+                    f"clash with {conflict.owner_a}@{conflict.generation_a}: {conflict.message}",
+                    tuple(resources),
+                    expected="time-disjoint reuse",
+                    actual=conflict.to_dict(),
+                )
+            )
+            # Code alias for callers that name the finding after the overlapping
+            # time segment rather than the conflict family.
+            findings.append(
+                AuditFinding(
+                    "time_overlap",
+                    FindingSeverity.CRITICAL,
+                    None,
+                    None,
+                    None,
+                    conflict.message,
+                    tuple(resources),
+                    expected="non-overlapping absolute windows",
+                    actual=conflict.to_dict(),
+                )
+            )
+            affected.update((conflict.owner_a, conflict.owner_b))
+            repairs.append(
+                RepairAction(
+                    "replan_service",
+                    conflict.owner_a,
+                    conflict.generation_a,
+                    conflict.owner_a,
+                    (("conflict", conflict.kind), ("resource", conflict.resource)),
+                )
+            )
+            repairs.append(
+                RepairAction(
+                    "replan_service",
+                    conflict.owner_b,
+                    conflict.generation_b,
+                    conflict.owner_b,
+                    (("conflict", conflict.kind), ("resource", conflict.resource)),
+                )
+            )
+        return findings, repairs, affected
+
+    def run(
+        self,
+        change: TopologyChange | None = None,
+        now: int | None = None,
+    ) -> AuditReport:
         records = tuple(record for record in self.ledger.records if record.active)
         findings: list[AuditFinding] = []
         repairs: list[RepairAction] = []
@@ -277,6 +393,12 @@ class AuditEngine:
         findings.extend(resource_findings)
         repairs.extend(resource_repairs)
         affected.update(item.service_id for item in resource_findings if item.service_id)
+        clock = now if now is not None else self.ledger.now
+        timeline = build_timeline(self.ledger, clock if clock is not None else 0)
+        time_findings, time_repairs, time_affected = self._time_findings(timeline)
+        findings.extend(time_findings)
+        repairs.extend(time_repairs)
+        affected.update(time_affected)
         spectrum = self.ledger.spectrum.snapshot()
         regenerators = self.ledger.regenerators.snapshot()
         repair_plan = RepairPlan(
@@ -303,6 +425,7 @@ class AuditEngine:
             repair_plan=repair_plan,
             checked_services=len(records),
             checked_claims=checked_claims,
+            timeline=timeline,
         )
 
     def apply_safe_releases(self, plan: RepairPlan) -> tuple[dict[str, object], ...]:

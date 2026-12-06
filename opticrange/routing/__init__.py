@@ -4,6 +4,7 @@ from .model import Demand, LightpathPlan, PlanPair, PlanSection, SearchStats
 from .planner import LightpathPlanner
 from .reference import exhaustive_continuous_plan
 from .pairs import PairCandidate, PairSearchResult, globally_feasible_pair
+from ..temporal import TimeWindow
 
 __all__ = [
     "Demand",
@@ -16,4 +17,5 @@ __all__ = [
     "PairCandidate",
     "PairSearchResult",
     "globally_feasible_pair",
+    "TimeWindow",
 ]
