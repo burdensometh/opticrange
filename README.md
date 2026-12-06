@@ -9,6 +9,8 @@ The planner exposes four complete workflows:
 - reserve a link- or SRLG-disjoint primary/backup pair in one transaction;
 - audit existing lightpaths after topology, spectrum, loss-model or regenerator changes.
 
+It also implements **shared protection groups**: backup paths whose working paths are endangered by mutually exclusive failure risks may share the same flex-grid slot capacity, while every working path and any backup that could activate simultaneously keeps an exclusive interval.
+
 All decisions are deterministic. A plan records the exact topology, spectrum, impairment and inventory revisions used to create it. The reservation layer rejects a stale plan instead of silently committing it against changed resources. Spectrum claims have owners, generations and transaction phases, so replayed release messages cannot erase a newer incarnation of a service.
 
 ## Quick start
@@ -33,6 +35,16 @@ Slots use half-open intervals `[start, end)`. A payload of width `w` with guard 
 
 Transparent sections are checked independently. Loss is recomputed from the pinned topology and the selected impairment-policy version; a saved aggregate is evidence, not authority. At a regeneration boundary the signal may change slots, but payload width remains constant and the selected node must have an available regenerator of the requested capability.
 
+## Shared protection groups
+
+A standby lightpath only carries traffic after the working path it protects fails. When the working paths of two services are endangered by disjoint sets of risks, their backups can never be needed at the same moment, so their backup claims may overlap on the same slot interval. OpticRange stores the **trigger risk set** of every protected service at commit time and enforces three rules:
+
+1. **Working paths stay exclusive.** A backup may never overlap a working claim, and backups with intersecting trigger risk sets (which could activate together) also keep exclusive capacity.
+2. **Overlap requires disjoint triggers and compatible budgets.** Two protection claims overlap only when their trigger risk sets are pairwise disjoint *and* they use the identical occupied interval with identical payload width. Any other overlap is rejected with a `shared_protection_conflict` whose evidence names the blocking service, its generation, the span and range, the intersecting or incompatible risk/budget, and the candidate's own trigger risks.
+3. **Failure activation is atomic.** `activate_failure` selects the actual occupier of every shared interval in one decision. If a single failure event triggers two backups that contend for the same slot, exactly one wins deterministically and the loser is reported as blocked, citing the blocking service and the failure risks that made the demands simultaneous. `clear_failure` returns the network to the standby state; both decisions are journaled (`protection_activated` / `protection_cleared`) and restored from the snapshot after a restart. Reservations cannot change while an activation is in effect.
+
+Trigger risks use the same identifiers as the topology: `span:<id>`, `lineage:<physical-lineage>` and `srlg:<name>`. The planner prefers reusing an existing compatible standby interval over consuming new free slots, so protected services genuinely collapse onto shared capacity.
+
 ## State and recovery
 
 The state directory contains a v1 JSON snapshot plus an append-only JSONL transaction journal. Snapshot replacement is atomic. A transaction first writes its intent, prepares spectrum and regenerators, writes the prepared record, then commits both resources and the ledger. Recovery rolls back an intent or prepared transaction lacking a commit record, and replays committed receipts idempotently. A deterministic failpoint can pause after each durable boundary for controlled local testing.
@@ -48,6 +60,7 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 | `impairment` | loss/OSNR policy, transparent-section proofs and regenerator inventory |
 | `routing` | continuity search, regenerated search, disjoint pairs and deterministic explanations |
 | `reservation` | stale-plan validation, journaling, atomic resource commit, release and recovery |
+| `protection` | trigger-risk sharing admission, atomic failure activation and blocking evidence |
 | `audit` | impact indexing, occupancy reconciliation, budget recheck and guarded repair plans |
 
 ## Verification workloads

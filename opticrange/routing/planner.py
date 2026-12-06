@@ -87,6 +87,7 @@ class LightpathPlanner:
         forbidden_spans: Iterable[str] = (),
         forbidden_srlgs: Iterable[str] = (),
         forbidden_lineages: Iterable[str] = (),
+        share_risks: frozenset[str] | None = None,
     ) -> LightpathPlan:
         paths = self._paths(
             demand,
@@ -99,14 +100,33 @@ class LightpathPlanner:
         rejected_budget = 0
         rejected_spectrum = 0
         scans = 0
-        for path in paths:
+        # When planning a shareable backup, first look for a path that reuses an
+        # existing standby interval; only then fall back to exclusive free capacity.
+        ordered_paths = paths
+        if share_risks:
+            reusable_first = sorted(
+                paths,
+                key=lambda candidate: (
+                    0
+                    if self._spectrum_state.reusable_protection_ranges(
+                        self.topology,
+                        candidate.spans,
+                        trigger_risks=share_risks,
+                        occupied_width=demand.occupied_slots,
+                    )
+                    else 1,
+                    candidate.stable_key,
+                ),
+            )
+            ordered_paths = tuple(reusable_first)
+        for path in ordered_paths:
             proof = evaluate_path(self.topology, path.spans, self.budget)
             if not proof.feasible:
                 rejected_budget += 1
                 continue
-            ranges = self._spectrum_state.common_free_ranges(self.topology, path.spans)
+            ranges = self._candidate_ranges(path.spans, demand, share_risks)
             scans += len(ranges)
-            fit = first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
+            fit = self._fit(path.spans, demand, share_risks)
             if fit is None:
                 rejected_spectrum += 1
                 continue
@@ -138,6 +158,51 @@ class LightpathPlanner:
             raise BudgetExceeded("all candidate paths exceed transparent budget")
         raise SpectrumUnavailable("no continuous interval is free on a budget-feasible path")
 
+    def _candidate_ranges(
+        self,
+        span_ids: tuple[str, ...],
+        demand: Demand,
+        share_risks: frozenset[str] | None,
+    ) -> tuple:
+        if not share_risks:
+            return self._spectrum_state.common_free_ranges(self.topology, span_ids)
+        # Prefer intervals already held by mutually-exclusive standbys so backup
+        # paths genuinely collapse onto shared capacity before touching free slots.
+        reusable = self._spectrum_state.reusable_protection_ranges(
+            self.topology,
+            span_ids,
+            trigger_risks=share_risks,
+            occupied_width=demand.occupied_slots,
+        )
+        exclusive = self._spectrum_state.common_free_ranges(self.topology, span_ids)
+        return tuple(list(reusable) + [item for item in exclusive if item not in frozenset(reusable)])
+
+    def _fit(
+        self,
+        span_ids: tuple[str, ...],
+        demand: Demand,
+        share_risks: frozenset[str] | None,
+    ):
+        if not share_risks:
+            ranges = self._spectrum_state.common_free_ranges(self.topology, span_ids)
+            return first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
+        # Prefer an interval already reserved by a mutually-exclusive standby so the
+        # new backup collapses onto shared capacity; fall back to ordinary free space.
+        reusable = self._spectrum_state.reusable_protection_ranges(
+            self.topology,
+            span_ids,
+            trigger_risks=share_risks,
+            occupied_width=demand.occupied_slots,
+        )
+        for interval in reusable:
+            if interval.width != demand.occupied_slots:
+                continue
+            if demand.alignment > 1 and interval.start % demand.alignment:
+                continue
+            return interval
+        ranges = self._spectrum_state.common_free_ranges(self.topology, span_ids)
+        return first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
+
     def plan_regenerated(
         self,
         demand: Demand,
@@ -146,6 +211,7 @@ class LightpathPlanner:
         forbidden_spans: Iterable[str] = (),
         forbidden_srlgs: Iterable[str] = (),
         forbidden_lineages: Iterable[str] = (),
+        share_risks: frozenset[str] | None = None,
     ) -> LightpathPlan:
         paths = self._paths(
             demand,
@@ -167,9 +233,9 @@ class LightpathPlanner:
             sections: list[PlanSection] = []
             spectrum_failed = False
             for index, section_proof in enumerate(proof.sections):
-                ranges = self._spectrum_state.common_free_ranges(self.topology, section_proof.span_ids)
+                ranges = self._candidate_ranges(section_proof.span_ids, demand, share_risks)
                 scans += len(ranges)
-                occupied = first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
+                occupied = self._fit(section_proof.span_ids, demand, share_risks)
                 if occupied is None:
                     spectrum_failed = True
                     break
@@ -209,15 +275,17 @@ class LightpathPlanner:
             raise BudgetExceeded("no candidate path can be split across available regenerators")
         raise SpectrumUnavailable("no per-section interval assignment is available")
 
-    def plan(self, demand: Demand, *, role: str = "working", **exclusions: object) -> LightpathPlan:
+    def plan(self, demand: Demand, *, role: str = "working", share_risks: frozenset[str] | None = None, **exclusions: object) -> LightpathPlan:
         if demand.allow_regeneration:
-            return self.plan_regenerated(demand, role=role, **exclusions)
-        return self.plan_continuous(demand, role=role, **exclusions)
+            return self.plan_regenerated(demand, role=role, share_risks=share_risks, **exclusions)
+        return self.plan_continuous(demand, role=role, share_risks=share_risks, **exclusions)
 
     def plan_protected(self, demand: Demand) -> PlanPair:
         if demand.protection not in {"link", "srlg"}:
             raise NoRouteError("protected planning requires link or srlg separation")
         working = self.plan(demand, role="working")
+        # The backup is triggered exactly by the risks carried by the working path.
+        trigger_risks = self.topology.risk_set(working.span_ids)
         forbidden_spans: frozenset[str] = frozenset()
         forbidden_srlgs: frozenset[str] = frozenset()
         forbidden_lineages: frozenset[str] = frozenset()
@@ -232,11 +300,13 @@ class LightpathPlanner:
         protection = self.plan(
             demand,
             role="protection",
+            share_risks=trigger_risks,
             forbidden_spans=forbidden_spans,
             forbidden_srlgs=forbidden_srlgs,
             forbidden_lineages=forbidden_lineages,
         )
-        return PlanPair(working, protection, demand.protection)
+        pair = PlanPair(working, protection, demand.protection)
+        return pair
 
     def replan_with_demand(self, plan: LightpathPlan, **changes: object) -> LightpathPlan:
         return self.plan(replace(plan.demand, **changes), role=plan.role)

@@ -10,6 +10,7 @@ from .audit import AuditEngine, AuditReport
 from .errors import ValidationError
 from .fiber import FiberSpan, Topology, TopologyChange, TopologyStore
 from .impairment import BudgetPolicy, RegeneratorPool, RegeneratorSnapshot
+from .protection import activate_failure, clear_failure
 from .reservation import ReservationLedger, ReservationReceipt
 from .routing import Demand, LightpathPlan, LightpathPlanner, PlanPair
 from .spectrum import GridSpec, SpectrumSnapshot, SpectrumState
@@ -118,6 +119,12 @@ class NetworkService:
     def release(self, service_id: str, generation: int | None = None) -> dict[str, object]:
         return self.ledger.release(service_id, generation).to_dict()
 
+    def activate_failure(self, failure_risks) -> dict[str, object]:
+        return activate_failure(self.ledger, failure_risks).to_dict()
+
+    def clear_failure(self) -> dict[str, object]:
+        return clear_failure(self.ledger)
+
     def apply_topology_change(
         self,
         *,
@@ -147,5 +154,6 @@ class NetworkService:
             "regenerators": self.ledger.regenerators.snapshot().to_dict(),
             "budget": self.budget.to_dict(),
             "ledger_revision": self.ledger.revision,
+            "activation": self.ledger.activation.to_dict() if self.ledger.activation else None,
             "records": [item.to_dict() for item in self.ledger.records],
         }

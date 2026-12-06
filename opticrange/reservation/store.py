@@ -8,6 +8,7 @@ from typing import Any, Iterable, Mapping
 from ..codec import append_jsonl, atomic_write_json, read_json, read_jsonl
 from ..errors import RecoveryError, ValidationError
 from ..impairment import RegeneratorSnapshot
+from ..protection.model import ActivationState
 from ..spectrum import SpectrumSnapshot
 from .model import ReservationRecord
 
@@ -45,6 +46,7 @@ class ReservationStore:
         records: Iterable[ReservationRecord],
         revision: int,
         sequence: int,
+        activation: ActivationState | None = None,
     ) -> None:
         atomic_write_json(
             self.snapshot_path,
@@ -55,10 +57,13 @@ class ReservationStore:
                 "spectrum": spectrum.to_dict(),
                 "regenerators": regenerators.to_dict(),
                 "records": [item.to_dict() for item in records],
+                "activation": activation.to_dict() if activation is not None else None,
             },
         )
 
-    def load(self) -> tuple[SpectrumSnapshot, RegeneratorSnapshot, list[ReservationRecord], int, int] | None:
+    def load(
+        self,
+    ) -> tuple[SpectrumSnapshot, RegeneratorSnapshot, list[ReservationRecord], int, int, ActivationState | None] | None:
         if not self.snapshot_path.exists():
             return None
         try:
@@ -71,12 +76,19 @@ class ReservationStore:
         regenerators = raw.get("regenerators")
         if not isinstance(spectrum, Mapping) or not isinstance(regenerators, Mapping):
             raise ValidationError("reservation snapshot lacks resources")
+        activation_raw = raw.get("activation")
+        activation = (
+            ActivationState.from_dict(activation_raw)
+            if isinstance(activation_raw, Mapping)
+            else None
+        )
         return (
             SpectrumSnapshot.from_dict(spectrum),
             RegeneratorSnapshot.from_dict(regenerators),
             [ReservationRecord.from_dict(item) for item in raw.get("records", [])],
             int(raw.get("revision", 1)),
             int(raw.get("sequence", 0)),
+            activation,
         )
 
     def summarize_transactions(self) -> dict[str, tuple[str, ...]]:

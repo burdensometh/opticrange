@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from ..codec import digest
-from ..errors import ReservationConflict, StalePlan, ValidationError
+from ..errors import ReservationConflict, SharedProtectionConflict, StalePlan, ValidationError
 from ..fiber import Topology
 from ..impairment import (
     BudgetPolicy,
@@ -17,6 +17,7 @@ from ..impairment import (
 )
 from ..routing import LightpathPlan, PlanPair
 from ..spectrum import Claim, ClaimPhase, SpectrumState
+from ..protection.model import ActivationState
 from .model import ReservationRecord, ReservationReceipt, ReservationStatus
 from .store import ReservationStore
 
@@ -69,6 +70,7 @@ class ReservationLedger:
         self.sequence = 0
         self._records: dict[tuple[str, int], ReservationRecord] = {}
         self._active: dict[str, int] = {}
+        self.activation: ActivationState | None = None
         self._store = ReservationStore(state_dir) if state_dir is not None else None
         self._failpoint = failpoint
 
@@ -107,6 +109,7 @@ class ReservationLedger:
                 records=self.records,
                 revision=self.revision,
                 sequence=self.sequence,
+                activation=self.activation,
             )
 
     def _validate_plan(self, plan: LightpathPlan) -> None:
@@ -131,10 +134,14 @@ class ReservationLedger:
         *,
         generation: int,
         transaction_id: str,
+        trigger_risks: frozenset[str],
     ) -> tuple[tuple[Claim, ...], tuple[RegeneratorClaim, ...]]:
         spectrum: list[Claim] = []
         regenerators: list[RegeneratorClaim] = []
         for plan in plans:
+            # Working paths always require exclusive capacity; only standby protection
+            # claims carry the trigger risk set that permits sharing.
+            plan_risks = trigger_risks if plan.role == "protection" else frozenset()
             for span_id, occupied, payload in plan.all_claims():
                 spectrum.append(
                     Claim(
@@ -146,6 +153,7 @@ class ReservationLedger:
                         transaction_id,
                         ClaimPhase.PREPARED,
                         plan.role,
+                        plan_risks,
                     )
                 )
             for node in plan.regeneration_nodes:
@@ -162,6 +170,69 @@ class ReservationLedger:
                 )
         return tuple(spectrum), tuple(regenerators)
 
+    def _admit_shared_protection(
+        self,
+        protection: LightpathPlan,
+        trigger_risks: frozenset[str],
+    ) -> None:
+        """Commit-time admission control for shared standby capacity.
+
+        A new backup may overlap an existing committed claim only when both are
+        standby protection claims whose trigger risk sets are disjoint and whose
+        path budgets are compatible (identical occupied interval and payload width).
+        Working paths and simultaneously activatable backups stay exclusive.
+        """
+
+        committed = tuple(
+            claim
+            for claim in self.spectrum.snapshot().claims
+            if claim.phase is ClaimPhase.COMMITTED
+        )
+        for span_id, occupied, payload in protection.all_claims():
+            for blocker in committed:
+                if blocker.span_id != span_id or not blocker.occupied.overlaps(occupied):
+                    continue
+                evidence = {
+                    "rejected_service": protection.demand.id,
+                    "span_id": span_id,
+                    "requested": occupied.to_list(),
+                    "blocking_service": blocker.owner,
+                    "blocking_generation": blocker.generation,
+                    "blocking_role": blocker.role,
+                    "blocking_range": blocker.occupied.to_list(),
+                    "blocking_trigger_risks": sorted(blocker.trigger_risks),
+                    "candidate_trigger_risks": sorted(trigger_risks),
+                }
+                if blocker.role != "protection" or not blocker.trigger_risks:
+                    raise SharedProtectionConflict(
+                        f"backup of {protection.demand.id} overlaps working/non-shareable "
+                        f"claim of {blocker.owner} on {span_id}",
+                        evidence={**evidence, "reason": "overlap_with_working_claim"},
+                    )
+                shared = trigger_risks & blocker.trigger_risks
+                if shared:
+                    raise SharedProtectionConflict(
+                        f"backup of {protection.demand.id} can activate simultaneously with "
+                        f"{blocker.owner}: shared trigger risks {sorted(shared)} on {span_id}",
+                        evidence={
+                            **evidence,
+                            "reason": "trigger_risks_intersect",
+                            "intersecting_risks": sorted(shared),
+                        },
+                    )
+                if blocker.occupied != occupied:
+                    raise SharedProtectionConflict(
+                        f"backup of {protection.demand.id} uses {occupied} but {blocker.owner} "
+                        f"holds {blocker.occupied} on {span_id}",
+                        evidence={**evidence, "reason": "occupied_intervals_differ"},
+                    )
+                if blocker.payload.width != payload.width:
+                    raise SharedProtectionConflict(
+                        f"backup of {protection.demand.id} payload width {payload.width} is "
+                        f"incompatible with {blocker.owner} width {blocker.payload.width} on {span_id}",
+                        evidence={**evidence, "reason": "payload_widths_differ"},
+                    )
+
     def _receipt(self, record: ReservationRecord, *, replayed: bool) -> ReservationReceipt:
         return ReservationReceipt(
             service_id=record.service_id,
@@ -177,6 +248,10 @@ class ReservationLedger:
         )
 
     def reserve(self, plan_or_pair: LightpathPlan | PlanPair) -> ReservationReceipt:
+        if self.activation is not None:
+            raise ReservationConflict(
+                "a failure activation is in effect; clear it before changing reservations"
+            )
         if isinstance(plan_or_pair, PlanPair):
             working = plan_or_pair.working
             protection = plan_or_pair.protection
@@ -200,6 +275,11 @@ class ReservationLedger:
             raise ReservationConflict(f"service {working.demand.id} already has an active generation")
         for plan in plans:
             self._validate_plan(plan)
+        trigger_risks = (
+            self.topology.risk_set(working.span_ids) if protection is not None else frozenset()
+        )
+        if protection is not None:
+            self._admit_shared_protection(protection, trigger_risks)
         generation = self._next_generation(working.demand.id)
         transaction_id = digest(
             {
@@ -210,7 +290,10 @@ class ReservationLedger:
             }
         )[:24]
         spectrum_claims, regenerator_claims = self._claims(
-            plans, generation=generation, transaction_id=transaction_id
+            plans,
+            generation=generation,
+            transaction_id=transaction_id,
+            trigger_risks=trigger_risks,
         )
         self._event(
             transaction_id,
@@ -244,6 +327,7 @@ class ReservationLedger:
                 transaction_id,
                 ReservationStatus.COMMITTED,
                 self.sequence,
+                trigger_risks=trigger_risks,
             )
             self._records[(record.service_id, record.generation)] = record
             self._active[record.service_id] = record.generation
@@ -262,6 +346,10 @@ class ReservationLedger:
             raise
 
     def release(self, service_id: str, generation: int | None = None) -> ReleaseReceipt:
+        if self.activation is not None:
+            raise ReservationConflict(
+                "a failure activation is in effect; clear it before releasing reservations"
+            )
         record = self.active(service_id)
         if record is None:
             if generation is not None:
@@ -357,7 +445,7 @@ class ReservationLedger:
             )
             ledger._persist()
             return ledger
-        spectrum_snapshot, regenerator_snapshot, records, revision, sequence = loaded
+        spectrum_snapshot, regenerator_snapshot, records, revision, sequence, activation = loaded
         ledger = cls(
             topology,
             budget,
@@ -368,6 +456,7 @@ class ReservationLedger:
         )
         ledger.revision = revision
         ledger.sequence = sequence
+        ledger.activation = activation
         for record in records:
             ledger._records[(record.service_id, record.generation)] = record
             if record.active:
@@ -377,6 +466,8 @@ class ReservationLedger:
         transaction_stages = store.summarize_transactions()
         for transaction_id, stages in transaction_stages.items():
             if "committed" in stages or "released" in stages or "aborted" in stages:
+                continue
+            if "protection_activated" in stages or "protection_cleared" in stages:
                 continue
             ledger.spectrum.abort_transaction(transaction_id)
             ledger.regenerators.abort_transaction(transaction_id)

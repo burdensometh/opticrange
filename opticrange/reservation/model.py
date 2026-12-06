@@ -26,6 +26,7 @@ class ReservationRecord:
     status: ReservationStatus
     commit_sequence: int
     released_sequence: int | None = None
+    trigger_risks: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.service_id or not self.transaction_id:
@@ -38,6 +39,10 @@ class ReservationRecord:
             raise ValidationError("protection plan does not belong to service")
         if self.status is ReservationStatus.RELEASED and self.released_sequence is None:
             raise ValidationError("released reservation requires released_sequence")
+        if any(not item for item in self.trigger_risks):
+            raise ValidationError("trigger risk identifiers cannot be empty")
+        if self.protection is not None and not self.trigger_risks:
+            raise ValidationError("a protected reservation requires a non-empty trigger risk set")
 
     @property
     def identity(self) -> str:
@@ -61,6 +66,7 @@ class ReservationRecord:
             ReservationStatus.RELEASED,
             self.commit_sequence,
             sequence,
+            self.trigger_risks,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -73,6 +79,7 @@ class ReservationRecord:
             "status": self.status.value,
             "commit_sequence": self.commit_sequence,
             "released_sequence": self.released_sequence,
+            "trigger_risks": sorted(self.trigger_risks),
         }
 
     @classmethod
@@ -89,6 +96,7 @@ class ReservationRecord:
             released_sequence=(
                 int(raw["released_sequence"]) if raw.get("released_sequence") is not None else None
             ),
+            trigger_risks=frozenset(str(item) for item in raw.get("trigger_risks", [])),
         )
 
 

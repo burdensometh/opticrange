@@ -38,6 +38,22 @@ class ReservationConflict(OpticRangeError):
     code = "reservation_conflict"
 
 
+class SharedProtectionConflict(ReservationConflict):
+    """Backup paths may overlap only when their trigger risks are mutually exclusive."""
+
+    code = "shared_protection_conflict"
+
+    def __init__(self, message: str, evidence: dict[str, object] | None = None) -> None:
+        super().__init__(message)
+        self.evidence = evidence or {}
+
+    def as_dict(self) -> dict[str, object]:
+        body = super().as_dict()
+        if self.evidence:
+            body["evidence"] = self.evidence
+        return body
+
+
 class StalePlan(ReservationConflict):
     code = "stale_plan"
 

@@ -54,6 +54,13 @@ class ScenarioRunner:
                 str(step.get("service_id", "")),
                 int(generation) if generation is not None else None,
             )
+        if operation == "activate_failure":
+            raw_risks = step.get("failure_risks", [])
+            if not isinstance(raw_risks, list) or not raw_risks:
+                raise ValidationError("activate_failure requires a non-empty failure_risks array")
+            return self.service.activate_failure(tuple(str(item) for item in raw_risks))
+        if operation == "clear_failure":
+            return self.service.clear_failure()
         if operation == "topology_update":
             updates = tuple(FiberSpan.from_dict(item) for item in step.get("updates", []))
             removals = tuple(str(item) for item in step.get("removals", []))

@@ -1,0 +1,39 @@
+{
+  "format": "opticrange-scenario-v1",
+  "network": {
+    "topology": {
+      "name": "shared-protection-demo",
+      "revision": 1,
+      "nodes": [
+        {"id": "A"}, {"id": "B"}, {"id": "C"},
+        {"id": "D"}, {"id": "E"}, {"id": "F"}
+      ],
+      "spans": [
+        {"id": "AB", "source": "A", "target": "B", "length_km": 45, "srlgs": ["north"], "slot_bands": [[0, 64]]},
+        {"id": "BD", "source": "B", "target": "D", "length_km": 45, "srlgs": ["north"], "slot_bands": [[0, 64]]},
+        {"id": "AC", "source": "A", "target": "C", "length_km": 50, "srlgs": ["south"], "slot_bands": [[0, 64]]},
+        {"id": "CD", "source": "C", "target": "D", "length_km": 50, "srlgs": ["south"], "slot_bands": [[0, 64]]},
+        {"id": "AE", "source": "A", "target": "E", "length_km": 80, "srlgs": ["west"], "slot_bands": [[0, 64]]},
+        {"id": "ED", "source": "E", "target": "D", "length_km": 80, "srlgs": ["east"], "slot_bands": [[0, 64]]},
+        {"id": "AF", "source": "A", "target": "F", "length_km": 75, "srlgs": ["reserve-a"], "slot_bands": [[0, 64]]},
+        {"id": "FD", "source": "F", "target": "D", "length_km": 75, "srlgs": ["reserve-b"], "slot_bands": [[0, 64]]}
+      ]
+    },
+    "grid": {"slots": 64, "reserved": [[30, 34]]},
+    "regenerators": {"capacities": {}, "claims": [], "revision": 1},
+    "budget": {
+      "version": "demo-v1",
+      "max_section_loss_db": 40,
+      "max_section_length_km": 200,
+      "launch_osnr_db": 32,
+      "min_osnr_db": 12
+    }
+  },
+  "steps": [
+    {"op": "reserve", "demand": {"id": "svc-north", "source": "A", "target": "D", "payload_slots": 5, "guard_slots": 1, "protection": "srlg"}},
+    {"op": "reserve", "demand": {"id": "svc-west", "source": "A", "target": "D", "payload_slots": 5, "guard_slots": 1, "protection": "srlg"}},
+    {"op": "activate_failure", "failure_risks": ["srlg:north"]},
+    {"op": "clear_failure"},
+    {"op": "inspect"}
+  ]
+}

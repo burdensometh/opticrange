@@ -75,6 +75,7 @@ class Claim:
     transaction_id: str
     phase: ClaimPhase
     role: str = "working"
+    trigger_risks: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.span_id or not self.owner or not self.transaction_id:
@@ -85,6 +86,14 @@ class Claim:
             raise ValidationError("occupied interval must contain payload")
         if self.role not in {"working", "protection"}:
             raise ValidationError("claim role must be working or protection")
+        if any(not item for item in self.trigger_risks):
+            raise ValidationError("trigger risk identifiers cannot be empty")
+
+    @property
+    def shareable(self) -> bool:
+        """Only standby protection claims carrying a trigger risk set can share slot capacity."""
+
+        return self.role == "protection" and bool(self.trigger_risks)
 
     @property
     def key(self) -> tuple[str, int, int, str, int]:
@@ -100,6 +109,7 @@ class Claim:
             self.transaction_id,
             ClaimPhase.COMMITTED,
             self.role,
+            self.trigger_risks,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -112,6 +122,7 @@ class Claim:
             "transaction_id": self.transaction_id,
             "phase": self.phase.value,
             "role": self.role,
+            "trigger_risks": sorted(self.trigger_risks),
         }
 
     @classmethod
@@ -125,6 +136,7 @@ class Claim:
             transaction_id=str(raw["transaction_id"]),
             phase=ClaimPhase(str(raw["phase"])),
             role=str(raw.get("role", "working")),
+            trigger_risks=frozenset(str(item) for item in raw.get("trigger_risks", [])),
         )
 
 

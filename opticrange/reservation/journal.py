@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping
 
 
-TERMINAL_STAGES = frozenset({"committed", "aborted", "released", "recovered_abort"})
+TERMINAL_STAGES = frozenset(
+    {"committed", "aborted", "released", "recovered_abort", "protection_cleared"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +79,12 @@ class JournalReport:
 
 def _allowed(previous: str | None, stage: str) -> bool:
     allowed = {
-        None: {"intent", "release_intent", "sample_boundary"},
+        None: {
+            "intent",
+            "release_intent",
+            "sample_boundary",
+            "protection_activated",
+        },
         "intent": {"spectrum_prepared", "aborted", "recovered_abort"},
         "spectrum_prepared": {"resources_prepared", "aborted", "recovered_abort"},
         "resources_prepared": {"committed", "aborted", "recovered_abort"},
@@ -87,6 +94,8 @@ def _allowed(previous: str | None, stage: str) -> bool:
         "released": set(),
         "aborted": set(),
         "recovered_abort": set(),
+        "protection_activated": {"protection_cleared", "recovered_abort"},
+        "protection_cleared": set(),
     }
     return stage in allowed.get(previous, set())
 
