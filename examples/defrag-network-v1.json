@@ -1,0 +1,45 @@
+{
+  "format": "opticrange-network-v1",
+  "network": {
+    "topology": {
+      "format": "opticrange-topology-v1",
+      "name": "defrag-demo",
+      "revision": 1,
+      "nodes": [
+        {"id": "A"},
+        {"id": "B"},
+        {"id": "C"},
+        {"id": "D"}
+      ],
+      "spans": [
+        {"id": "AB", "source": "A", "target": "B", "length_km": 40, "srlgs": ["north"], "slot_bands": [[0, 64]]},
+        {"id": "BD", "source": "B", "target": "D", "length_km": 40, "srlgs": ["north"], "slot_bands": [[0, 64]]},
+        {"id": "AC", "source": "A", "target": "C", "length_km": 44, "srlgs": ["south"], "slot_bands": [[0, 64]]},
+        {"id": "CD", "source": "C", "target": "D", "length_km": 44, "srlgs": ["south"], "slot_bands": [[0, 64]]}
+      ]
+    },
+    "grid": {
+      "version": "flex-grid-v1",
+      "slots": 64,
+      "spacing_ghz": 6.25,
+      "base_frequency_thz": 191.3,
+      "reserved": [[30, 34]]
+    },
+    "regenerators": {
+      "format": "opticrange-regenerators-v1",
+      "revision": 1,
+      "capacities": {},
+      "claims": []
+    },
+    "budget": {
+      "version": "demo-v1",
+      "max_section_loss_db": 26,
+      "max_section_length_km": 110,
+      "launch_osnr_db": 32,
+      "min_osnr_db": 12,
+      "span_noise_factor": 0.015,
+      "regeneration_penalty_db": 0.3,
+      "rounding_digits": 6
+    }
+  }
+}

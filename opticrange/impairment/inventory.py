@@ -163,7 +163,13 @@ class RegeneratorPool:
             if self._used(claim.node_id, claim.capability) > capacity:
                 raise ValidationError(f"regenerator claims exceed capacity at {claim.node_id}")
 
-    def prepare(self, claims: Iterable[RegeneratorClaim], *, expected_revision: int) -> int:
+    def prepare(
+        self,
+        claims: Iterable[RegeneratorClaim],
+        *,
+        expected_revision: int,
+        allow_self_owner: str | None = None,
+    ) -> int:
         batch = tuple(claims)
         if expected_revision != self.revision:
             raise ReservationConflict(
@@ -176,9 +182,17 @@ class RegeneratorPool:
             key = (claim.node_id, claim.capability)
             additions[key] = additions.get(key, 0) + claim.units
         for (node, capability), units in additions.items():
-            if self.available(node, capability) < units:
+            held_by_others = sum(
+                item.units
+                for item in self._claims
+                if item.node_id == node
+                and item.capability == capability
+                and not (allow_self_owner is not None and item.owner == allow_self_owner)
+            )
+            if held_by_others + units > self.capacities.get(node, {}).get(capability, 0):
                 raise RegeneratorUnavailable(
-                    f"{node}/{capability}: needs {units}, available {self.available(node, capability)}"
+                    f"{node}/{capability}: needs {units}, available "
+                    f"{self.capacities.get(node, {}).get(capability, 0) - held_by_others}"
                 )
         if batch:
             self._claims.extend(batch)

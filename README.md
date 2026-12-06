@@ -9,6 +9,11 @@ The planner exposes four complete workflows:
 - reserve a link- or SRLG-disjoint primary/backup pair in one transaction;
 - audit existing lightpaths after topology, spectrum, loss-model or regenerator changes.
 
+It also provides a fifth workflow, **make-before-break spectrum
+defragmentation** (`opticrange.migration`, `opticrange defrag`): it compacts the
+committed occupancy so a large-bandwidth lightpath blocked by fragmentation can
+be admitted, without interrupting any live service.
+
 All decisions are deterministic. A plan records the exact topology, spectrum, impairment and inventory revisions used to create it. The reservation layer rejects a stale plan instead of silently committing it against changed resources. Spectrum claims have owners, generations and transaction phases, so replayed release messages cannot erase a newer incarnation of a service.
 
 ## Quick start
@@ -21,6 +26,7 @@ python -m opticrange validate examples/diamond-v1.json
 python -m opticrange run examples/continuous-v1.json --state var/demo-state
 python -m opticrange run examples/protected-v1.json --state var/protected-state
 python -m opticrange audit examples/change-audit-v1.json --state var/protected-state
+python scripts/defrag_demo.py
 ```
 
 `run` prints a JSON receipt containing the chosen fiber path, slot intervals, per-section loss proof, regenerator use and committed resource generation. Repeating the same request ID returns the existing receipt when the demand is identical; reusing the ID for different content is rejected.
@@ -49,6 +55,44 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 | `routing` | continuity search, regenerated search, disjoint pairs and deterministic explanations |
 | `reservation` | stale-plan validation, journaling, atomic resource commit, release and recovery |
 | `audit` | impact indexing, occupancy reconciliation, budget recheck and guarded repair plans |
+| `migration` | deadlock-free make-before-break defragmentation, independent target recompute and reconciliation |
+
+## Spectrum defragmentation
+
+`opticrange defrag NETWORK --state STATE [--execute] [--services S ...]` builds
+an ordered migration plan from a fragmented reservation state and, with
+`--execute`, applies it and reconciles the result.
+
+Each migration step is one atomic make-before-break transaction with an exact
+phase order:
+
+1. **lock** the new path's spans and slot intervals (spectrum prepare);
+2. **confirm** the recomputed transparent-section loss/OSNR budget and, for
+   protected services, the working/protection risk separation;
+3. **switch owner** to a new service generation (commit) while the old
+   generation stays committed, so the service never loses its path;
+4. **release** the old generation's spectrum and regenerator claims.
+
+The step ordering is deadlock free by construction. A step only runs when every
+resource it needs is free aside from the moving service's own prior claims;
+dependency edges always point to a strictly earlier step. When the blocking
+graph contains a cycle (services that must each wait for another), a service on
+the cycle is first **parked** on a free interval that no target placement will
+later need, which breaks the cycle. A fully packed swap with no parking interval
+is reported as an unbreakable, infeasible plan rather than attempted.
+
+Failure semantics follow from the per-step transaction: a failed prepare or
+commit aborts that step completely (no prepared claims survive), services
+already switched remain on their new generation, and services not yet switched
+keep their old generation. Re-running an executed plan is idempotent; steps at
+the target generation are skipped and superseded parking steps are detected.
+
+The target state is computed twice, independently: the production planner packs
+each service to first-fit on its fixed route (or full reoptimization with
+`--allow-reroute`), and `migration.reference` re-enumerates paths and every
+aligned slot window with a private DFS/window scanner. The plan is rejected if
+the two disagree, and a post-execution reconciliation re-derives expected claims
+and reruns the independent recompute against the live ledger.
 
 ## Verification workloads
 

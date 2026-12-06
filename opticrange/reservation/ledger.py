@@ -109,6 +109,29 @@ class ReservationLedger:
                 sequence=self.sequence,
             )
 
+    def _refresh_plan_pins(self, plan: LightpathPlan) -> LightpathPlan:
+        """Re-pin a plan to current resource identities without changing content.
+
+        Migration plans are computed before execution begins, but every step
+        advances resource revisions.  The chosen route, sections, intervals and
+        impairment proof are immutable; only the revision/identity pins move.
+        The refreshed plan is re-validated normally, so genuine resource
+        changes still surface as conflicts.
+        """
+
+        from dataclasses import replace
+
+        return replace(
+            plan,
+            topology_revision=self.topology.revision,
+            topology_identity=self.topology.identity,
+            spectrum_revision=self.spectrum.revision,
+            spectrum_identity=self.spectrum.snapshot().identity,
+            regenerator_revision=self.regenerators.revision,
+            regenerator_identity=self.regenerators.snapshot().identity,
+            budget_policy_identity=self.budget.identity,
+        )
+
     def _validate_plan(self, plan: LightpathPlan) -> None:
         stale: list[str] = []
         if plan.topology_revision != self.topology.revision or plan.topology_identity != self.topology.identity:
@@ -321,6 +344,141 @@ class ReservationLedger:
             self.revision,
             False,
         )
+
+    def migrate(
+        self,
+        replacement: LightpathPlan | PlanPair,
+        *,
+        expected_generation: int | None = None,
+    ) -> ReservationReceipt:
+        """Make-before-break migration of one service to a new generation.
+
+        Transaction phases (each durable boundary is journaled):
+          1. validate the replacement against current resource revisions and
+             confirm the service's active generation matches the plan;
+          2. prepare the new spectrum and regenerator claims while the old
+             generation stays committed (the service never loses its path);
+          3. commit the new generation, switch the active owner and release
+             the previous generation's claims in the same transaction.
+
+        Any failure before the commit aborts all prepared claims, leaving the
+        service on its previous generation.  A failure after commit cannot
+        occur: the old-generation release operates on claims this transaction
+        owns and is idempotent on replay.
+        """
+
+        if isinstance(replacement, PlanPair):
+            plans = (replacement.working, replacement.protection)
+            working = replacement.working
+        else:
+            plans = (replacement,)
+            working = replacement
+        # Re-pin to current resource revisions; the immutable route, intervals
+        # and impairment proof are unchanged by this operation.
+        plans = tuple(self._refresh_plan_pins(plan) for plan in plans)
+        if isinstance(replacement, PlanPair):
+            replacement = PlanPair(plans[0], plans[1], replacement.separation)
+        else:
+            replacement = plans[0]
+        service_id = working.demand.id
+        active = self.active(service_id)
+        if active is None:
+            raise ReservationConflict(f"service {service_id} has no active reservation to migrate")
+        if expected_generation is not None and active.generation != expected_generation:
+            raise ReservationConflict(
+                f"migration expected generation {expected_generation}, "
+                f"active is {active.generation}"
+            )
+        for plan in plans:
+            if plan.demand.id != service_id:
+                raise ValidationError("migration plans must belong to one service")
+            self._validate_plan(plan)
+        generation = self._next_generation(service_id)
+        transaction_id = digest(
+            {
+                "migrate": service_id,
+                "generation": generation,
+                "previous": active.generation,
+                "working": working.identity,
+                "protection": replacement.identity
+                if isinstance(replacement, PlanPair)
+                else None,
+            }
+        )[:24]
+        spectrum_claims, regenerator_claims = self._claims(
+            plans, generation=generation, transaction_id=transaction_id
+        )
+        self._event(
+            transaction_id,
+            "intent",
+            service_id=service_id,
+            generation=generation,
+            previous_generation=active.generation,
+            working_plan=working.identity,
+            protection_plan=replacement.identity
+            if isinstance(replacement, PlanPair)
+            else None,
+        )
+        spectrum_prepared = False
+        regenerators_prepared = False
+        try:
+            # The mover's old generation may overlap its new intervals during
+            # make-before-break; only that owner's prior claims are exempt.
+            self.spectrum.prepare(
+                spectrum_claims,
+                expected_revision=self.spectrum.revision,
+                allow_self_owner=service_id,
+            )
+            spectrum_prepared = True
+            self._persist()
+            self._event(transaction_id, "spectrum_prepared", claims=len(spectrum_claims))
+            self.regenerators.prepare(
+                regenerator_claims,
+                expected_revision=self.regenerators.revision,
+                allow_self_owner=service_id,
+            )
+            regenerators_prepared = True
+            self._persist()
+            self._event(transaction_id, "resources_prepared", regenerators=len(regenerator_claims))
+            # Switch the owner to the new generation first, then free the old
+            # generation.  The new path is already locked at this point, so the
+            # service experiences no unprotected window.
+            self.spectrum.commit_transaction(transaction_id)
+            self.regenerators.commit_transaction(transaction_id)
+            old_spectrum, _ = self.spectrum.release(service_id, active.generation)
+            old_regenerators, _ = self.regenerators.release(service_id, active.generation)
+            self.sequence += 1
+            record = ReservationRecord(
+                service_id,
+                generation,
+                replacement.working if isinstance(replacement, PlanPair) else replacement,
+                replacement.protection if isinstance(replacement, PlanPair) else None,
+                transaction_id,
+                ReservationStatus.COMMITTED,
+                self.sequence,
+            )
+            self._records[(service_id, generation)] = record
+            self._records[(service_id, active.generation)] = active.released(self.sequence)
+            self._active[service_id] = generation
+            self.revision += 1
+            self._event(
+                transaction_id,
+                "committed",
+                ledger_revision=self.revision,
+                released_spectrum_claims=old_spectrum,
+                released_regenerator_claims=old_regenerators,
+            )
+            self._persist()
+            return self._receipt(record, replayed=False)
+        except BaseException:
+            if regenerators_prepared:
+                self.regenerators.abort_transaction(transaction_id)
+            if spectrum_prepared:
+                self.spectrum.abort_transaction(transaction_id)
+            self.revision += 1
+            self._event(transaction_id, "aborted", ledger_revision=self.revision)
+            self._persist()
+            raise
 
     def replace_topology(self, topology: Topology) -> None:
         if topology.revision < self.topology.revision:

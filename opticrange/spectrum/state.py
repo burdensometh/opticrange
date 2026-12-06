@@ -115,7 +115,13 @@ class SpectrumState:
             return None
         return occupied, SlotRange(occupied.start + guard, occupied.end - guard)
 
-    def prepare(self, claims: Iterable[Claim], *, expected_revision: int) -> int:
+    def prepare(
+        self,
+        claims: Iterable[Claim],
+        *,
+        expected_revision: int,
+        allow_self_owner: str | None = None,
+    ) -> int:
         batch = tuple(claims)
         if expected_revision != self.revision:
             raise ReservationConflict(
@@ -131,7 +137,15 @@ class SpectrumState:
                 raise SpectrumUnavailable(f"claim for {claim.span_id} exceeds grid")
             if any(claim.occupied.overlaps(item) for item in self.grid.reserved):
                 raise SpectrumUnavailable(f"claim for {claim.span_id} overlaps reserved grid")
-            conflicts = self.conflicts(claim.span_id, claim.occupied)
+            conflicts = [
+                item
+                for item in self.conflicts(claim.span_id, claim.occupied)
+                if not (
+                    allow_self_owner is not None
+                    and item.blocking_owner == allow_self_owner
+                    and item.blocking_owner == claim.owner
+                )
+            ]
             if conflicts:
                 blocker = conflicts[0]
                 raise SpectrumUnavailable(

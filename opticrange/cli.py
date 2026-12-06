@@ -98,6 +98,52 @@ def command_inspect(args: argparse.Namespace) -> object:
     }
 
 
+def command_defrag(args: argparse.Namespace) -> object:
+    """Build, optionally execute, and reconcile a defragmentation migration."""
+
+    from .migration import (
+        build_migration_plan,
+        execute_migration_plan,
+        reconcile,
+    )
+    from .service import load_network
+    from .reservation import ReservationLedger, ReservationStore
+    from .spectrum import SpectrumState
+    from .impairment import RegeneratorPool
+
+    document = _load(args.document)
+    definition = load_network(document)
+    store = ReservationStore(args.state)
+    loaded = store.load()
+    if loaded is None:
+        raise ValidationError("defrag requires an existing reservation state directory")
+    spectrum_snapshot, regenerator_snapshot, _records, _revision, _sequence = loaded
+    ledger = ReservationLedger.open(
+        definition.topology,
+        definition.budget,
+        SpectrumState.from_snapshot(spectrum_snapshot),
+        RegeneratorPool.from_snapshot(regenerator_snapshot),
+        args.state,
+    )
+
+    service_ids = tuple(args.services) if args.services else None
+    plan = build_migration_plan(
+        ledger,
+        service_ids=service_ids,
+        verify=not args.skip_reference,
+        keep_routes=not args.allow_reroute,
+    )
+    result: dict[str, object] = {
+        "format": "opticrange-defrag-result-v1",
+        "plan": plan.to_dict(),
+    }
+    if args.execute:
+        execution = execute_migration_plan(ledger, plan)
+        result["execution"] = execution.to_dict()
+        result["reconciliation"] = reconcile(ledger, plan).to_dict()
+    return result
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="opticrange")
     root.add_argument("--output", help="write JSON to this path; default stdout")
@@ -117,6 +163,33 @@ def parser() -> argparse.ArgumentParser:
     inspect = commands.add_parser("inspect", help="inspect a stopped state directory")
     inspect.add_argument("state")
     inspect.set_defaults(handler=command_inspect)
+    defrag = commands.add_parser(
+        "defrag",
+        help="build a make-before-break defragmentation migration plan",
+    )
+    defrag.add_argument("document", help="network document matching the state topology")
+    defrag.add_argument("--state", required=True, help="reservation state directory")
+    defrag.add_argument(
+        "--execute",
+        action="store_true",
+        help="execute the migration and reconcile the final state",
+    )
+    defrag.add_argument(
+        "--services",
+        nargs="*",
+        help="limit migration to these service ids (default: all active)",
+    )
+    defrag.add_argument(
+        "--allow-reroute",
+        action="store_true",
+        help="permit full reoptimization instead of fixed-route compaction",
+    )
+    defrag.add_argument(
+        "--skip-reference",
+        action="store_true",
+        help="skip the independent reference cross-check",
+    )
+    defrag.set_defaults(handler=command_defrag)
     return root
 
 
