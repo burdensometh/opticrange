@@ -34,6 +34,10 @@ class RegeneratorUnavailable(OpticRangeError):
     code = "regenerator_unavailable"
 
 
+class ConversionBandUnsupported(OpticRangeError):
+    code = "conversion_band_unsupported"
+
+
 class ReservationConflict(OpticRangeError):
     code = "reservation_conflict"
 

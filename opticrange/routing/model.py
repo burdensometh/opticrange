@@ -12,6 +12,58 @@ from ..spectrum import SlotRange
 
 
 @dataclass(frozen=True, slots=True)
+class RegeneratorAssignment:
+    """The concrete regenerator resource consumed at one boundary."""
+
+    node_id: str
+    capability: str
+    incoming: SlotRange
+    outgoing: SlotRange
+    channel_id: str | None = None
+    input_band: SlotRange | None = None
+    output_band: SlotRange | None = None
+
+    def __post_init__(self) -> None:
+        if not self.node_id or not self.capability:
+            raise ValidationError("regenerator assignment identifiers cannot be empty")
+        band_pair = (self.input_band is None, self.output_band is None, self.channel_id is None)
+        if len(set(band_pair)) != 1:
+            raise ValidationError(
+                "conversion assignments require input band, output band and channel id together"
+            )
+
+    @property
+    def converts(self) -> bool:
+        return self.channel_id is not None
+
+    def to_dict(self) -> dict[str, object]:
+        value = {
+            "node_id": self.node_id,
+            "capability": self.capability,
+            "incoming": self.incoming.to_list(),
+            "outgoing": self.outgoing.to_list(),
+            "channel_id": self.channel_id,
+        }
+        if self.input_band is not None:
+            value["input_band"] = self.input_band.to_list()
+            value["output_band"] = self.output_band.to_list()
+        return value
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> "RegeneratorAssignment":
+        channel_id = raw.get("channel_id")
+        return cls(
+            node_id=str(raw["node_id"]),
+            capability=str(raw["capability"]),
+            incoming=SlotRange.parse(raw["incoming"]),
+            outgoing=SlotRange.parse(raw["outgoing"]),
+            channel_id=str(channel_id) if channel_id is not None else None,
+            input_band=SlotRange.parse(raw["input_band"]) if "input_band" in raw else None,
+            output_band=SlotRange.parse(raw["output_band"]) if "output_band" in raw else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class Demand:
     id: str
     source: str
@@ -137,6 +189,8 @@ class SearchStats:
     rejected_topology: int = 0
     rejected_budget: int = 0
     rejected_spectrum: int = 0
+    rejected_band: int = 0
+    rejected_regenerator_capacity: int = 0
     interval_scans: int = 0
     expanded_states: int = 0
 
@@ -146,6 +200,8 @@ class SearchStats:
             self.rejected_topology + other.rejected_topology,
             self.rejected_budget + other.rejected_budget,
             self.rejected_spectrum + other.rejected_spectrum,
+            self.rejected_band + other.rejected_band,
+            self.rejected_regenerator_capacity + other.rejected_regenerator_capacity,
             self.interval_scans + other.interval_scans,
             self.expanded_states + other.expanded_states,
         )
@@ -156,6 +212,8 @@ class SearchStats:
             "rejected_topology": self.rejected_topology,
             "rejected_budget": self.rejected_budget,
             "rejected_spectrum": self.rejected_spectrum,
+            "rejected_band": self.rejected_band,
+            "rejected_regenerator_capacity": self.rejected_regenerator_capacity,
             "interval_scans": self.interval_scans,
             "expanded_states": self.expanded_states,
         }
@@ -167,6 +225,8 @@ class SearchStats:
             int(raw.get("rejected_topology", 0)),
             int(raw.get("rejected_budget", 0)),
             int(raw.get("rejected_spectrum", 0)),
+            int(raw.get("rejected_band", 0)),
+            int(raw.get("rejected_regenerator_capacity", 0)),
             int(raw.get("interval_scans", 0)),
             int(raw.get("expanded_states", 0)),
         )
@@ -189,6 +249,7 @@ class LightpathPlan:
     budget_policy_identity: str
     stats: SearchStats
     explanation: tuple[str, ...]
+    regenerator_assignments: tuple[RegeneratorAssignment, ...] = ()
 
     def __post_init__(self) -> None:
         if self.role not in {"working", "protection"}:
@@ -202,6 +263,14 @@ class LightpathPlan:
             raise ValidationError("plan endpoints do not match demand")
         if not self.proof.feasible:
             raise ValidationError("cannot construct a plan from an infeasible proof")
+        assignment_nodes = tuple(item.node_id for item in self.regenerator_assignments)
+        if assignment_nodes != self.proof.regeneration_nodes:
+            raise ValidationError(
+                "regenerator assignments must match the proof regeneration nodes in order"
+            )
+        for assignment in self.regenerator_assignments:
+            if assignment.capability != self.demand.regenerator_capability:
+                raise ValidationError("regenerator assignment capability does not match demand")
 
     @property
     def regeneration_nodes(self) -> tuple[str, ...]:
@@ -238,6 +307,7 @@ class LightpathPlan:
             "budget_policy_identity": self.budget_policy_identity,
             "stats": self.stats.to_dict(),
             "explanation": list(self.explanation),
+            "regenerator_assignments": [item.to_dict() for item in self.regenerator_assignments],
         }
         if include_identity:
             value["identity"] = digest(value)
@@ -245,13 +315,35 @@ class LightpathPlan:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "LightpathPlan":
+        sections = tuple(PlanSection.from_dict(item) for item in raw["sections"])
+        proof = PathProof.from_dict(raw["proof"])
+        demand = Demand.from_dict(raw["demand"])
+        assignments_raw = raw.get("regenerator_assignments")
+        if isinstance(assignments_raw, list) and assignments_raw:
+            assignments = tuple(
+                RegeneratorAssignment.from_dict(item)
+                for item in assignments_raw
+                if isinstance(item, Mapping)
+            )
+        else:
+            # Plans persisted before conversion channels were modelled treated
+            # every boundary as a generic same-band unit.
+            assignments = tuple(
+                RegeneratorAssignment(
+                    node,
+                    demand.regenerator_capability,
+                    sections[index].occupied,
+                    sections[index + 1].occupied,
+                )
+                for index, node in enumerate(proof.regeneration_nodes)
+            )
         return cls(
-            demand=Demand.from_dict(raw["demand"]),
+            demand=demand,
             role=str(raw["role"]),
             span_ids=tuple(str(item) for item in raw["span_ids"]),
             node_ids=tuple(str(item) for item in raw["node_ids"]),
-            sections=tuple(PlanSection.from_dict(item) for item in raw["sections"]),
-            proof=PathProof.from_dict(raw["proof"]),
+            sections=sections,
+            proof=proof,
             topology_revision=int(raw["topology_revision"]),
             topology_identity=str(raw["topology_identity"]),
             spectrum_revision=int(raw["spectrum_revision"]),
@@ -261,6 +353,7 @@ class LightpathPlan:
             budget_policy_identity=str(raw["budget_policy_identity"]),
             stats=SearchStats.from_dict(raw.get("stats", {})),
             explanation=tuple(str(item) for item in raw.get("explanation", [])),
+            regenerator_assignments=assignments,
         )
 
 

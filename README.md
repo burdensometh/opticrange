@@ -29,9 +29,22 @@ python -m opticrange audit examples/change-audit-v1.json --state var/protected-s
 
 A topology document contains `nodes`, directed `spans`, a grid and optional regenerator pools. Span IDs are stable identities. Parallel spans are valid. A span has length, attenuation, connector and amplifier contributions, capacity bands and zero or more SRLG identifiers. Reverse direction is a different span with its own loss and availability.
 
+The regenerator inventory maps each node to generic unit capacities keyed by capability and, optionally, to named conversion channels that declare the input and output frequency bands they bridge together with a simultaneous-conversion capacity. Both are revisioned resources whose exact identity is pinned into every plan.
+
 Slots use half-open intervals `[start, end)`. A payload of width `w` with guard `g` occupies `w + 2g` slots, while the returned payload interval excludes the guards. Adjacent allocations are valid only when their occupied intervals do not overlap. Reserved grid bands participate in every free-space calculation.
 
 Transparent sections are checked independently. Loss is recomputed from the pinned topology and the selected impairment-policy version; a saved aggregate is evidence, not authority. At a regeneration boundary the signal may change slots, but payload width remains constant and the selected node must have an available regenerator of the requested capability.
+
+### Regeneration bands and conversion channels
+
+Not every regenerator can translate between arbitrary frequency bands. The regenerator inventory therefore describes two resource kinds per node:
+
+- **generic units**, keyed by capability. These are pass-through devices: they can terminate and re-emit a section only while the signal keeps the same occupied slot interval;
+- **conversion channels**, each declaring an `input_band`, an `output_band`, a capability and a simultaneous-conversion `capacity`. A frequency change at a boundary is allowed only when a channel's input band contains the incoming section interval and its output band contains the outgoing section interval.
+
+Segment planning enforces this per boundary: a split is accepted only when the boundary device supports the exact input/output slot pair of the adjacent sections. Same-frequency pass-through still uses any compatible generic unit, so inventories without conversion channels keep their legacy behaviour for transparent boundaries. The plan records the concrete `RegeneratorAssignment` (generic unit or named channel with both bands) at every boundary.
+
+Reservation and rollback deduct the specific resource: a conversion claim carries the channel id and both bands, and channel capacity is accounted independently of the generic pool. Releasing or aborting a transaction returns exactly the channels it held. Failures are reported as two distinct classes — `conversion_band_unsupported` when no declared channel bridges the required bands, and `regenerator_unavailable` when a band-compatible channel exists but its simultaneous capacity is exhausted. Audits surface the same distinction through the `regenerator_band_unsupported` and `regenerator_capacity_exhausted` findings.
 
 ## State and recovery
 
@@ -45,7 +58,7 @@ The state directory contains a v1 JSON snapshot plus an append-only JSONL transa
 | --- | --- |
 | `fiber` | directed topology, revisions, SRLGs, path enumeration and topology change sets |
 | `spectrum` | grids, half-open intervals, claims, conflict explanations and free-range indexes |
-| `impairment` | loss/OSNR policy, transparent-section proofs and regenerator inventory |
+| `impairment` | loss/OSNR policy, transparent-section proofs and band-aware regenerator inventory with conversion channels |
 | `routing` | continuity search, regenerated search, disjoint pairs and deterministic explanations |
 | `reservation` | stale-plan validation, journaling, atomic resource commit, release and recovery |
 | `audit` | impact indexing, occupancy reconciliation, budget recheck and guarded repair plans |

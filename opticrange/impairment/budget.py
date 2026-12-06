@@ -279,35 +279,62 @@ def split_feasible_sections(
 ) -> PathProof | None:
     """Find a minimum-regenerator feasible split with deterministic tie breaking."""
 
+    options = enumerate_feasible_splits(topology, span_ids, policy, capable_nodes, limit=1)
+    return options[0] if options else None
+
+
+def enumerate_feasible_splits(
+    topology: Topology,
+    span_ids: Iterable[str],
+    policy: BudgetPolicy,
+    capable_nodes: Iterable[str],
+    *,
+    limit: int = 16,
+) -> tuple[PathProof, ...]:
+    """Enumerate feasible ordered section splits, minimum regenerators first.
+
+    Two splits are ordered by (regenerator count, boundary node tuple). At each
+    path position only non-dominated states are retained: a state with the same
+    boundary prefix is dominated by another carrying no more regenerators, so
+    the per-position state table stays bounded on long paths.
+    """
+
     identifiers = tuple(span_ids)
     if not identifiers:
-        return PathProof((), (), True, policy.version)
+        return (PathProof((), (), True, policy.version),)
     spans = tuple(topology.spans[item] for item in identifiers)
     nodes = topology.span_path_nodes(identifiers)
     capable = frozenset(capable_nodes)
     size = len(nodes)
-    best: list[tuple[int, tuple[str, ...], tuple[SectionProof, ...]] | None] = [None] * size
-    best[0] = (0, (), ())
+    width = max(limit, 1)
+
+    @dataclass(frozen=True, slots=True)
+    class _State:
+        count: int
+        regens: tuple[str, ...]
+        proofs: tuple[SectionProof, ...]
+
+    states: list[dict[tuple[str, ...], _State]] = [dict() for _ in range(size)]
+    states[0][()] = _State(0, (), ())
     for start in range(size - 1):
-        state = best[start]
-        if state is None:
-            continue
-        for end in range(start + 1, size):
-            proof = evaluate_section(spans[start:end], policy)
-            if not proof.feasible:
-                continue
-            if end < size - 1 and nodes[end] not in capable:
-                continue
-            extra = 0 if end == size - 1 else 1
-            regens = state[1] + (() if extra == 0 else (nodes[end],))
-            candidate = (state[0] + extra, regens, state[2] + (proof,))
-            existing = best[end]
-            if existing is None or (candidate[0], candidate[1]) < (existing[0], existing[1]):
-                best[end] = candidate
-    result = best[-1]
-    if result is None:
-        return None
-    return PathProof(result[2], result[1], True, policy.version)
+        bucket = sorted(states[start].values(), key=lambda item: (item.count, item.regens))[:width]
+        for state in bucket:
+            for end in range(start + 1, size):
+                proof = evaluate_section(spans[start:end], policy)
+                if not proof.feasible:
+                    continue
+                if end < size - 1 and nodes[end] not in capable:
+                    continue
+                extra = 0 if end == size - 1 else 1
+                regens = state.regens + (() if extra == 0 else (nodes[end],))
+                candidate = _State(state.count + extra, regens, state.proofs + (proof,))
+                existing = states[end].get(regens)
+                if existing is None or candidate.count < existing.count:
+                    states[end][regens] = candidate
+    final = sorted(states[-1].values(), key=lambda item: (item.count, item.regens))[:width]
+    return tuple(
+        PathProof(item.proofs, item.regens, True, policy.version) for item in final
+    )
 
 
 def require_transparent(topology: Topology, span_ids: Iterable[str], policy: BudgetPolicy) -> PathProof:

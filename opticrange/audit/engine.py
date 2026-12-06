@@ -9,6 +9,7 @@ from ..errors import RepairPreconditionFailed, TopologyError
 from ..fiber import Topology, TopologyChange
 from ..impairment import BudgetPolicy, evaluate_path
 from ..reservation import ReservationLedger, ReservationRecord
+from ..routing import RegeneratorAssignment
 from ..spectrum import ClaimPhase
 from .impact import ImpactIndex
 from .model import AuditFinding, AuditReport, FindingSeverity, RepairAction, RepairPlan
@@ -18,6 +19,107 @@ from .reference import reference_claims_for_records
 class AuditEngine:
     def __init__(self, ledger: ReservationLedger) -> None:
         self.ledger = ledger
+
+    def _plan_assignments(
+        self, plan: object
+    ) -> tuple[RegeneratorAssignment, ...]:
+        if plan.regenerator_assignments:
+            return plan.regenerator_assignments
+        # Plans recorded before conversion channels were modelled: derive the
+        # same-band generic-unit assignment from adjacent section intervals.
+        assignments: list[RegeneratorAssignment] = []
+        sections = plan.sections
+        for index, node in enumerate(plan.regeneration_nodes):
+            assignments.append(
+                RegeneratorAssignment(
+                    node,
+                    plan.demand.regenerator_capability,
+                    sections[index].occupied,
+                    sections[index + 1].occupied,
+                )
+            )
+        return tuple(assignments)
+
+    def _regenerator_inventory_findings(
+        self, record: ReservationRecord
+    ) -> list[AuditFinding]:
+        findings: list[AuditFinding] = []
+        snapshot = self.ledger.regenerators.snapshot()
+        for plan in record.plans:
+            assignments = self._plan_assignments(plan)
+            for assignment in assignments:
+                node = assignment.node_id
+                incoming = assignment.incoming
+                outgoing = assignment.outgoing
+                capability = assignment.capability
+                supported = snapshot.supports_conversion(node, incoming, outgoing, capability)
+                if not supported:
+                    findings.append(
+                        AuditFinding(
+                            "regenerator_band_unsupported",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            plan.role,
+                            "the boundary device declares no input/output band pair bridging "
+                            "the adjacent section intervals",
+                            (
+                                node,
+                                f"incoming={incoming.start}-{incoming.end}",
+                                f"outgoing={outgoing.start}-{outgoing.end}",
+                            ),
+                            expected=capability,
+                            actual=None,
+                        )
+                    )
+                    continue
+                # Capacity is judged against other owners: this service's own
+                # committed claim is the resource it is entitled to hold.
+                if assignment.converts:
+                    total = next(
+                        channel.capacity
+                        for channel in snapshot.channels(node)
+                        if channel.channel_id == assignment.channel_id
+                    )
+                    foreign = sum(
+                        claim.units
+                        for claim in snapshot.claims
+                        if claim.node_id == node
+                        and claim.channel_id == assignment.channel_id
+                        and (claim.owner, claim.generation)
+                        != (record.service_id, record.generation)
+                    )
+                    exhausted = foreign >= total
+                    resource = f"{node}/{assignment.channel_id}"
+                else:
+                    total = int(snapshot.capacities.get(node, {}).get(capability, 0))
+                    foreign = sum(
+                        claim.units
+                        for claim in snapshot.claims
+                        if claim.node_id == node
+                        and claim.capability == capability
+                        and not claim.is_conversion
+                        and (claim.owner, claim.generation)
+                        != (record.service_id, record.generation)
+                    )
+                    exhausted = foreign >= total
+                    resource = f"{node}/{capability}"
+                if exhausted:
+                    findings.append(
+                        AuditFinding(
+                            "regenerator_capacity_exhausted",
+                            FindingSeverity.CRITICAL,
+                            record.service_id,
+                            record.generation,
+                            plan.role,
+                            "a band-compatible regenerator resource exists but every "
+                            "simultaneous conversion channel is in use by other services",
+                            (resource,),
+                            expected=1,
+                            actual=max(total - foreign, 0),
+                        )
+                    )
+        return findings
 
     def _topology_findings(self, record: ReservationRecord) -> list[AuditFinding]:
         findings: list[AuditFinding] = []
@@ -181,16 +283,29 @@ class AuditEngine:
                 )
             )
         actual_regenerators = Counter(
-            (claim.node_id, claim.owner, claim.generation, claim.capability)
+            (
+                claim.node_id,
+                claim.owner,
+                claim.generation,
+                claim.capability,
+                claim.channel_id or "",
+                (
+                    (claim.input_band.start, claim.input_band.end)
+                    if claim.input_band is not None
+                    else ()
+                ),
+                (
+                    (claim.output_band.start, claim.output_band.end)
+                    if claim.output_band is not None
+                    else ()
+                ),
+            )
             for claim in regenerator_snapshot.claims
             if claim.phase.value == "committed"
         )
-        expected_regenerator_counter = Counter(
-            (item.node_id, item.owner, item.generation, item.capability)
-            for item in expected_regenerators
-        )
+        expected_regenerator_counter = Counter(item.key for item in expected_regenerators)
         for key, count in sorted((expected_regenerator_counter - actual_regenerators).items()):
-            node, owner, generation, _ = key
+            node, owner, generation, capability, channel = key[:5]
             findings.append(
                 AuditFinding(
                     "missing_regenerator_claim",
@@ -199,13 +314,13 @@ class AuditEngine:
                     generation,
                     None,
                     "a regenerated plan has no matching inventory owner record",
-                    (node,),
+                    (f"{node}:{channel or capability}",),
                     expected=count,
                     actual=0,
                 )
             )
         for key, count in sorted((actual_regenerators - expected_regenerator_counter).items()):
-            node, owner, generation, capability = key
+            node, owner, generation, capability, channel = key[:5]
             findings.append(
                 AuditFinding(
                     "orphan_regenerator_claim",
@@ -214,7 +329,7 @@ class AuditEngine:
                     generation,
                     None,
                     "a committed regenerator owner record is not backed by an active plan",
-                    (node,),
+                    (f"{node}:{channel or capability}",),
                     expected=0,
                     actual=count,
                 )
@@ -225,7 +340,7 @@ class AuditEngine:
                     owner,
                     generation,
                     node,
-                    (("capability", capability),),
+                    (("capability", capability), ("channel", channel)),
                 )
             )
         prepared = [claim for claim in spectrum_snapshot.claims if claim.phase is ClaimPhase.PREPARED]
@@ -267,9 +382,18 @@ class AuditEngine:
         for record in records:
             per_record = self._topology_findings(record)
             findings.extend(per_record)
-            if per_record:
+            inventory_findings = self._regenerator_inventory_findings(record)
+            findings.extend(inventory_findings)
+            if per_record or inventory_findings:
                 affected.add(record.service_id)
             if any(item.severity is FindingSeverity.CRITICAL for item in per_record):
+                repairs.append(
+                    RepairAction("replan_service", record.service_id, record.generation, record.service_id)
+                )
+            if any(
+                item.code in {"regenerator_band_unsupported", "regenerator_capacity_exhausted"}
+                for item in inventory_findings
+            ):
                 repairs.append(
                     RepairAction("replan_service", record.service_id, record.generation, record.service_id)
                 )

@@ -148,18 +148,37 @@ class ReservationLedger:
                         plan.role,
                     )
                 )
-            for node in plan.regeneration_nodes:
-                regenerators.append(
-                    RegeneratorClaim(
-                        node,
-                        plan.demand.id,
-                        generation,
-                        transaction_id,
-                        plan.demand.regenerator_capability,
-                        1,
-                        RegeneratorPhase.PREPARED,
+            if plan.regenerator_assignments:
+                for assignment in plan.regenerator_assignments:
+                    regenerators.append(
+                        RegeneratorClaim(
+                            assignment.node_id,
+                            plan.demand.id,
+                            generation,
+                            transaction_id,
+                            assignment.capability,
+                            1,
+                            RegeneratorPhase.PREPARED,
+                            assignment.input_band,
+                            assignment.output_band,
+                            assignment.channel_id,
+                        )
                     )
-                )
+            else:
+                # Legacy plans produced before conversion channels existed:
+                # every boundary was treated as a generic same-band unit.
+                for node in plan.regeneration_nodes:
+                    regenerators.append(
+                        RegeneratorClaim(
+                            node,
+                            plan.demand.id,
+                            generation,
+                            transaction_id,
+                            plan.demand.regenerator_capability,
+                            1,
+                            RegeneratorPhase.PREPARED,
+                        )
+                    )
         return tuple(spectrum), tuple(regenerators)
 
     def _receipt(self, record: ReservationRecord, *, replayed: bool) -> ReservationReceipt:

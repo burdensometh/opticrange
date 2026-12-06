@@ -10,7 +10,16 @@
       ]
     },
     "grid":{"slots":64,"reserved":[[28,36]]},
-    "regenerators":{"capacities":{"E":{"default":2}},"claims":[],"revision":1},
+    "regenerators":{
+      "capacities":{"E":{"default":2}},
+      "conversions":{
+        "E":[
+          {"channel_id":"E-low-to-mid","input_band":[0,32],"output_band":[8,40],"capability":"default","capacity":1},
+          {"channel_id":"E-mid-to-low","input_band":[8,40],"output_band":[0,32],"capability":"default","capacity":1}
+        ]
+      },
+      "claims":[],"revision":1
+    },
     "budget":{"version":"demo-v1","max_section_loss_db":26,"max_section_length_km":110,"launch_osnr_db":32,"min_osnr_db":12}
   },
   "steps":[

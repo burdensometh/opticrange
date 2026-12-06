@@ -5,17 +5,23 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Iterable
 
-from ..errors import BudgetExceeded, NoRouteError, SpectrumUnavailable
-from ..fiber import PathCandidate, Topology, enumerate_paths
+from ..errors import (
+    BudgetExceeded,
+    ConversionBandUnsupported,
+    NoRouteError,
+    RegeneratorUnavailable,
+    SpectrumUnavailable,
+)
+from ..fiber import PathCandidate, enumerate_paths
 from ..impairment import (
     BudgetPolicy,
-    PathProof,
+    RegeneratorBinding,
     RegeneratorSnapshot,
+    enumerate_feasible_splits,
     evaluate_path,
-    split_feasible_sections,
 )
 from ..spectrum import SpectrumSnapshot, SpectrumState, first_fit
-from .model import Demand, LightpathPlan, PlanPair, PlanSection, SearchStats
+from .model import Demand, LightpathPlan, PlanPair, PlanSection, RegeneratorAssignment, SearchStats
 
 
 class LightpathPlanner:
@@ -60,6 +66,7 @@ class LightpathPlanner:
         sections: tuple[PlanSection, ...],
         stats: SearchStats,
         explanation: Iterable[str],
+        assignments: tuple[RegeneratorAssignment, ...] = (),
     ) -> LightpathPlan:
         return LightpathPlan(
             demand=demand,
@@ -77,6 +84,7 @@ class LightpathPlanner:
             budget_policy_identity=self.budget.identity,
             stats=stats,
             explanation=tuple(explanation),
+            regenerator_assignments=assignments,
         )
 
     def plan_continuous(
@@ -155,58 +163,151 @@ class LightpathPlanner:
         )
         if not paths:
             raise NoRouteError(f"no path for {demand.source}->{demand.target}")
-        capable = self.regenerators.capable_nodes(demand.regenerator_capability)
+        # A node is a candidate boundary when it exposes the requested
+        # capability through either a generic unit or a conversion channel.
+        capable = frozenset(
+            node
+            for node in set(self.regenerators.capacities) | set(self.regenerators.conversions)
+            if self.regenerators.available(node, demand.regenerator_capability) > 0
+            or any(
+                channel.capability == demand.regenerator_capability
+                and self.regenerators.channel_available(node, channel.channel_id) > 0
+                for channel in self.regenerators.channels(node)
+            )
+        )
         rejected_budget = 0
         rejected_spectrum = 0
+        rejected_band = 0
+        rejected_capacity = 0
         scans = 0
+        expanded = 0
         for path in paths:
-            proof = split_feasible_sections(self.topology, path.spans, self.budget, capable)
-            if proof is None:
+            options = enumerate_feasible_splits(
+                self.topology,
+                path.spans,
+                self.budget,
+                capable,
+                limit=demand.candidate_limit,
+            )
+            expanded += len(options)
+            if not options:
                 rejected_budget += 1
                 continue
-            sections: list[PlanSection] = []
-            spectrum_failed = False
-            for index, section_proof in enumerate(proof.sections):
-                ranges = self._spectrum_state.common_free_ranges(self.topology, section_proof.span_ids)
-                scans += len(ranges)
-                occupied = first_fit(ranges, demand.occupied_slots, alignment=demand.alignment)
-                if occupied is None:
-                    spectrum_failed = True
-                    break
-                payload = type(occupied)(
-                    occupied.start + demand.guard_slots,
-                    occupied.end - demand.guard_slots,
-                )
-                sections.append(
-                    PlanSection(
-                        index,
-                        section_proof.source,
-                        section_proof.target,
-                        section_proof.span_ids,
-                        occupied,
-                        payload,
-                        section_proof,
-                        index < len(proof.sections) - 1,
+            # Each path contributes at most one rejection class, ranked so the
+            # most specific regenerator explanation is never hidden by a split
+            # whose only problem was spectrum placement.
+            path_spectrum_failed = False
+            path_band_failed = False
+            path_capacity_failed = False
+            for proof in options:
+                sections: list[PlanSection] = []
+                occupied_ranges = []
+                spectrum_failed = False
+                for index, section_proof in enumerate(proof.sections):
+                    ranges = self._spectrum_state.common_free_ranges(
+                        self.topology, section_proof.span_ids
                     )
+                    scans += len(ranges)
+                    occupied = first_fit(
+                        ranges, demand.occupied_slots, alignment=demand.alignment
+                    )
+                    if occupied is None:
+                        spectrum_failed = True
+                        break
+                    occupied_ranges.append(occupied)
+                    payload = type(occupied)(
+                        occupied.start + demand.guard_slots,
+                        occupied.end - demand.guard_slots,
+                    )
+                    sections.append(
+                        PlanSection(
+                            index,
+                            section_proof.source,
+                            section_proof.target,
+                            section_proof.span_ids,
+                            occupied,
+                            payload,
+                            section_proof,
+                            index < len(proof.sections) - 1,
+                        )
+                    )
+                if spectrum_failed:
+                    path_spectrum_failed = True
+                    continue
+                bindings: list[RegeneratorBinding] = []
+                band_failed = False
+                capacity_failed = False
+                for boundary, node in enumerate(proof.regeneration_nodes):
+                    incoming = occupied_ranges[boundary]
+                    outgoing = occupied_ranges[boundary + 1]
+                    if not self.regenerators.supports_conversion(
+                        node, incoming, outgoing, demand.regenerator_capability
+                    ):
+                        band_failed = True
+                        break
+                    binding = self.regenerators.resolve_binding(
+                        node, incoming, outgoing, demand.regenerator_capability
+                    )
+                    if binding is None:
+                        capacity_failed = True
+                        break
+                    bindings.append(binding)
+                if band_failed:
+                    path_band_failed = True
+                    continue
+                if capacity_failed:
+                    path_capacity_failed = True
+                    continue
+                assignments = tuple(
+                    RegeneratorAssignment(
+                        binding.node_id,
+                        binding.capability,
+                        binding.incoming,
+                        binding.outgoing,
+                        binding.channel_id,
+                        binding.input_band,
+                        binding.output_band,
+                    )
+                    for binding in bindings
                 )
-            if spectrum_failed:
+                stats = SearchStats(
+                    candidate_paths=len(paths),
+                    rejected_budget=rejected_budget,
+                    rejected_spectrum=rejected_spectrum,
+                    rejected_band=rejected_band,
+                    rejected_regenerator_capacity=rejected_capacity,
+                    interval_scans=scans,
+                    expanded_states=len(paths) + expanded,
+                )
+                explanation = (
+                    f"selected path ordinal {path.ordinal} with {len(proof.sections)} transparent sections",
+                    "regeneration boundaries are the minimum-count feasible ordered nodes",
+                    "a frequency change at a boundary consumes a conversion channel whose input "
+                    "and output bands contain both sections; same-frequency pass-through uses a "
+                    "compatible generic unit",
+                )
+                return self._make_plan(
+                    demand, role, path, proof, tuple(sections), stats, explanation, assignments
+                )
+            if path_band_failed:
+                rejected_band += 1
+            elif path_capacity_failed:
+                rejected_capacity += 1
+            else:
                 rejected_spectrum += 1
-                continue
-            stats = SearchStats(
-                candidate_paths=len(paths),
-                rejected_budget=rejected_budget,
-                rejected_spectrum=rejected_spectrum,
-                interval_scans=scans,
-                expanded_states=len(paths) + len(proof.sections),
-            )
-            explanation = (
-                f"selected path ordinal {path.ordinal} with {len(proof.sections)} transparent sections",
-                "regeneration boundaries are the minimum-count feasible ordered nodes",
-                "each section has its own continuous interval and may change frequency only at regeneration",
-            )
-            return self._make_plan(demand, role, path, proof, tuple(sections), stats, explanation)
         if rejected_budget == len(paths):
             raise BudgetExceeded("no candidate path can be split across available regenerators")
+        decided = rejected_budget + rejected_spectrum + rejected_band + rejected_capacity
+        if rejected_band and decided == len(paths):
+            raise ConversionBandUnsupported(
+                "no boundary device declares a conversion channel bridging the required "
+                "input and output frequency bands"
+            )
+        if rejected_capacity and not rejected_spectrum and decided == len(paths):
+            raise RegeneratorUnavailable(
+                "all band-compatible conversion channels have their simultaneous conversion "
+                "capacity exhausted"
+            )
         raise SpectrumUnavailable("no per-section interval assignment is available")
 
     def plan(self, demand: Demand, *, role: str = "working", **exclusions: object) -> LightpathPlan:

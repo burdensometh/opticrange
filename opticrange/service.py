@@ -52,6 +52,7 @@ def load_network(raw: Mapping[str, object]) -> NetworkDefinition:
         regenerators_raw = {
             "format": "opticrange-regenerators-v1",
             "capacities": regenerators_raw.get("capacities", regenerators_raw),
+            "conversions": regenerators_raw.get("conversions", {}),
             "claims": regenerators_raw.get("claims", []),
             "revision": regenerators_raw.get("revision", 1),
         }
